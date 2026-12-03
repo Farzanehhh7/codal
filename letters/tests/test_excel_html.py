@@ -196,3 +196,15 @@ class UnitTests(TestCase):
             self.assertEqual(parse_letter(l)["unit"], "میلیون ریال")
             l.refresh_from_db()
             self.assertEqual(l.unit_rials, 1_000_000)
+
+
+class NonFiniteTests(TestCase):
+    def test_infinity_and_nan_are_none(self):
+        for bad in ("Infinity", "-Infinity", "NaN", "inf", "(Infinity)", "1" + "0" * 30):
+            self.assertIsNone(parse_number(bad), bad)
+
+    def test_line_with_infinity_pct_is_kept(self):
+        html = f"<h3>صورت سود و زيان</h3><table>{HEAD}<tr><td>درآمدهاي عملياتي</td><td>۱۰</td><td>۰</td><td>۵</td><td>-Infinity</td></tr></table>"
+        line = parse_html_excel(html)[0]["lines"][0]
+        self.assertEqual(line["v1"], Decimal("10"))
+        self.assertIsNone(line["pct_change"])

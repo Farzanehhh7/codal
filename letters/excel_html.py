@@ -12,6 +12,7 @@ _ZERO_WIDTH = "\u200c\u200b\u200d\u00ad\ufeff"
 _SQUASH = re.compile(rf"[\s{_ZERO_WIDTH}]+")
 _NUM_STRIP = re.compile(r"[,\u066c\s%]")
 _BIDI = re.compile("[\u200e\u200f\u202a-\u202e\u2066-\u2069]")  # invisible direction marks
+_MAX_ABS = Decimal(10) ** 24
 AUDIT_MARKERS = {"حسابرسیشده", "حسابرسینشده"}
 
 
@@ -40,6 +41,9 @@ def parse_number(s):
     try:
         d = Decimal(t)
     except InvalidOperation:
+        return None
+    # Decimal happily parses 'Infinity', '-Infinity', 'NaN' (seen in real files for x/0 percentages)
+    if not d.is_finite() or abs(d) >= _MAX_ABS:
         return None
     return -d if neg else d
 
@@ -166,6 +170,11 @@ def classify(heading: str, rows: list) -> str:
     return "other"
 
 
+def _pct(cell):
+    d = parse_number(cell)
+    return d if d is not None and abs(d) < Decimal(10) ** 11 else None  # fits DecimalField(16, 4)
+
+
 def extract_lines(rows: list) -> list[dict]:
     """Rows after the 'شرح' header -> lines with up to 3 value columns + % change."""
     hi = next((i for i, r in enumerate(rows) if r and squash(r[0]) == "شرح"), None)
@@ -198,7 +207,7 @@ def extract_lines(rows: list) -> list[dict]:
                 "label": label,
                 "label_key": squash(label),
                 "v1": vals[0], "v2": vals[1], "v3": vals[2],
-                "pct_change": parse_number(cells[pct_idx]) if pct_idx is not None else None,
+                "pct_change": _pct(cells[pct_idx]) if pct_idx is not None else None,
             }
         )
     return lines
