@@ -40,6 +40,8 @@ class Letter(models.Model):
     excel_file = models.FileField(upload_to="excel/", blank=True)
     first_seen_at = models.DateTimeField(auto_now_add=True)
     parsed_at = models.DateTimeField(null=True, blank=True)  # when the Excel/HTML was parsed
+    unit_text = models.CharField(max_length=40, blank=True)   # e.g. «میلیون ریال» (from the file's own note)
+    unit_rials = models.BigIntegerField(null=True, blank=True)  # rials per 1 unit of the amounts; None if the note was not found
 
     class Meta:
         ordering = ["-published_at"]

@@ -3,7 +3,7 @@ import logging
 from django.db import transaction
 from django.utils import timezone
 
-from .excel_html import parse_html_excel
+from .excel_html import detect_unit, parse_html_excel
 from .models import Letter, StatementLine, StatementTable
 from .parsing import item_to_fields
 
@@ -55,7 +55,9 @@ def parse_letter(letter) -> dict:
         raw = f.read()
     if raw[:2] == b"PK":
         raise UnsupportedFormat("real .xlsx file; this parser handles Codal's HTML-Excel only")
-    tables = parse_html_excel(raw.decode("utf-8", errors="replace"))
+    text = raw.decode("utf-8", errors="replace")
+    tables = parse_html_excel(text)
+    unit_text, unit_rials = detect_unit(text)
     n_lines = 0
     with transaction.atomic():
         letter.tables.all().delete()  # cascades to lines
@@ -71,5 +73,6 @@ def parse_letter(letter) -> dict:
             StatementLine.objects.bulk_create(lines)
             n_lines += len(lines)
         letter.parsed_at = timezone.now()
-        letter.save(update_fields=["parsed_at"])
-    return {"tables": len(tables), "lines": n_lines}
+        letter.unit_text, letter.unit_rials = unit_text, unit_rials
+        letter.save(update_fields=["parsed_at", "unit_text", "unit_rials"])
+    return {"tables": len(tables), "lines": n_lines, "unit": unit_text or None}

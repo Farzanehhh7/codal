@@ -8,7 +8,7 @@ from decimal import Decimal
 from django.core.files.base import ContentFile
 from django.test import TestCase, override_settings
 
-from letters.excel_html import classify, parse_html_excel, parse_number, squash
+from letters.excel_html import classify, detect_unit, parse_html_excel, parse_number, squash
 from letters.models import Letter, StatementLine, StatementTable
 from letters.services import parse_letter
 
@@ -132,7 +132,7 @@ class ParseLetterTests(TestCase):
     def test_empty_report_marks_parsed(self):
         with tempfile.TemporaryDirectory() as d, override_settings(MEDIA_ROOT=d):
             l = self.make_letter(EMPTY_REPORT.encode("utf-8"))
-            self.assertEqual(parse_letter(l), {"tables": 0, "lines": 0})
+            self.assertEqual(parse_letter(l), {"tables": 0, "lines": 0, "unit": None})
             l.refresh_from_db()
             self.assertIsNotNone(l.parsed_at)
 
@@ -170,3 +170,29 @@ class MoreKindsTests(TestCase):
         sales = "<table><tr><td>نوع گروه یا محصول</td><td>واحد</td><td>واقعی</td></tr><tr><td>کامیونت</td><td>دستگاه</td><td>118</td></tr></table>"
         kinds = [t["kind"] for t in parse_html_excel(board + subs + sales)]
         self.assertEqual(kinds, ["board", "subsidiaries", "sales_stats"])
+
+
+class UnitTests(TestCase):
+    def test_detect_million_rials(self):
+        html = "<div>x</div><td>کلیه مبالغ درج شده به میلیون ریال می باشد</td><td>واحد</td><td>میلیون ریال</td>"
+        self.assertEqual(detect_unit(html), ("میلیون ریال", 1_000_000))
+
+    def test_detect_plain_rials_and_toman(self):
+        self.assertEqual(detect_unit("<p>کلیه مبالغ به ریال است</p>"), ("ریال", 1))
+        self.assertEqual(detect_unit("<p>کلیه مبالغ به هزار تومان است</p>"), ("هزار تومان", 10_000))
+
+    def test_sales_unit_column_is_not_the_statement_unit(self):
+        self.assertEqual(detect_unit("<td>کامیونت</td><td>میلیون ریال</td><td>15,520,874</td>"), ("", None))
+
+    def test_header_only_board_table_continues(self):
+        head = "<table><tr><td>نام عضو حقیقی یا حقوقی قدیم هیئت مدیره</td><td>سمت</td></tr></table>"
+        body = "<table><tr><td>الف</td><td>رئیس</td></tr></table>"
+        self.assertEqual([t["kind"] for t in parse_html_excel(head + body)], ["board", "board"])
+
+    def test_parse_letter_stores_unit(self):
+        with tempfile.TemporaryDirectory() as d, override_settings(MEDIA_ROOT=d):
+            l = Letter.objects.create(tracing_no=2, symbol="x", company_name="x", title="t", published_at="2026-12-03T10:00:00Z", raw={})
+            l.excel_file.save("2.html", ContentFile((HTML + "<td>کلیه مبالغ درج شده به میلیون ریال می باشد</td>").encode()), save=True)
+            self.assertEqual(parse_letter(l)["unit"], "میلیون ریال")
+            l.refresh_from_db()
+            self.assertEqual(l.unit_rials, 1_000_000)

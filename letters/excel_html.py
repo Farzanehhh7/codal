@@ -206,6 +206,24 @@ def extract_lines(rows: list) -> list[dict]:
 
 TYPED_KINDS = {"income", "comprehensive", "balance", "cashflow"}
 
+_UNIT_RE = re.compile(r"مبالغ(?:\s+\S+){0,6}?\s+به\s+(میلیارد|میلیون|هزار)?\s*(ریال|تومان)")
+_SCALE = {None: 1, "هزار": 10**3, "میلیون": 10**6, "میلیارد": 10**9}
+
+
+def detect_unit(text: str):
+    """Find the document-wide note «کلیه مبالغ درج شده به میلیون ریال می باشد».
+
+    Returns (unit_text, rials_per_unit) or ("", None) when no note is found.
+    """
+    t = re.sub(r"<(style|script).*?</\1>", " ", text, flags=re.S | re.I)
+    t = clean_text(re.sub(r"<[^>]+>", " ", t))
+    m = _UNIT_RE.search(t)
+    if not m:
+        return "", None
+    scale, currency = m.group(1), m.group(2)
+    rials = _SCALE[scale] * (10 if currency == "تومان" else 1)
+    return " ".join(x for x in (scale, currency) if x), rials
+
 
 def parse_html_excel(text: str) -> list[dict]:
     p = _TableCollector()
@@ -228,4 +246,8 @@ def parse_html_excel(text: str) -> list[dict]:
                 "lines": extract_lines(rows) if kind in TYPED_KINDS else [],
             }
         )
+    # a header-only table (e.g. board members header) followed by its unlabeled body table
+    for prev, cur in zip(out, out[1:]):
+        if cur["kind"] == "other" and prev["kind"] in ("board", "subsidiaries", "sales_stats") and len(prev["rows"]) == 1:
+            cur["kind"] = prev["kind"]
     return out
