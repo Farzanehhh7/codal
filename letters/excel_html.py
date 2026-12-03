@@ -1,0 +1,211 @@
+"""Parse the files Codal serves as 'Excel': they are HTML ('Excel Workbook Frameset'), not .xlsx.
+
+Pure functions, no Django imports. Entry point: parse_html_excel(text).
+"""
+import re
+from decimal import Decimal, InvalidOperation
+from html.parser import HTMLParser
+
+from .parsing import norm
+
+_ZERO_WIDTH = "\u200c\u200b\u200d\u00ad\ufeff"
+_SQUASH = re.compile(rf"[\s{_ZERO_WIDTH}]+")
+_NUM_STRIP = re.compile(r"[,\u066c\s%]")
+AUDIT_MARKERS = {"حسابرسیشده", "حسابرسینشده"}
+
+
+def clean_text(s) -> str:
+    """Normalise digits/letters, drop soft hyphens, collapse whitespace (keeps ZWNJ)."""
+    s = norm(s).replace("ى", "ی").replace("\u00ad", "").replace("\ufeff", "")
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def squash(s) -> str:
+    """Matching key: cleaned text without any whitespace or zero-width characters."""
+    return _SQUASH.sub("", clean_text(s))
+
+
+def parse_number(s):
+    """'(۲۱,۰۶۵,۶۱۲)' -> Decimal('-21065612'); '--' / '' -> None."""
+    t = clean_text(s).replace("٫", ".").replace("\u2212", "-")
+    t = _NUM_STRIP.sub("", t)
+    if t in ("", "-", "--", "---"):
+        return None
+    neg = False
+    if t.startswith("(") and t.endswith(")"):
+        neg, t = True, t[1:-1]
+    if t.startswith("-"):
+        neg, t = True, t[1:]
+    try:
+        d = Decimal(t)
+    except InvalidOperation:
+        return None
+    return -d if neg else d
+
+
+class _TableCollector(HTMLParser):
+    HEADINGS = {"h1", "h2", "h3", "h4", "h5"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.tables, self.stack = [], []
+        self.heading, self._in_heading, self._hbuf = "", False, []
+
+    def _close_cell(self):
+        if not self.stack:
+            return
+        t = self.stack[-1]
+        if t["cell"] is not None:
+            text = clean_text("".join(t["cell"]))
+            if t["row"] is not None:
+                t["row"].extend([text] + [""] * (t["span"] - 1))
+            t["cell"] = None
+
+    def _close_row(self):
+        if not self.stack:
+            return
+        self._close_cell()
+        t = self.stack[-1]
+        if t["row"] is not None:
+            t["rows"].append(t["row"])
+            t["row"] = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.HEADINGS:
+            self._in_heading, self._hbuf = True, []
+        elif tag == "table":
+            t = {"heading": self.heading, "rows": [], "row": None, "cell": None, "span": 1}
+            self.heading = ""  # a heading belongs to the next table only
+            self.tables.append(t)
+            self.stack.append(t)
+        elif tag == "tr" and self.stack:
+            self._close_row()
+            self.stack[-1]["row"] = []
+        elif tag in ("td", "th") and self.stack:
+            self._close_cell()
+            t = self.stack[-1]
+            if t["row"] is None:
+                t["row"] = []
+            try:
+                span = max(1, int(dict(attrs).get("colspan") or 1))
+            except ValueError:
+                span = 1
+            t["span"], t["cell"] = min(span, 50), []
+        elif tag == "br" and self.stack and self.stack[-1]["cell"] is not None:
+            self.stack[-1]["cell"].append(" ")
+
+    def handle_endtag(self, tag):
+        if tag in self.HEADINGS:
+            if self._in_heading:
+                self.heading = clean_text("".join(self._hbuf))
+                self._in_heading = False
+        elif tag in ("td", "th"):
+            self._close_cell()
+        elif tag == "tr":
+            self._close_row()
+        elif tag == "table" and self.stack:
+            self._close_row()
+            self.stack.pop()
+
+    def handle_data(self, data):
+        if self.stack and self.stack[-1]["cell"] is not None:
+            self.stack[-1]["cell"].append(data)
+        elif self._in_heading:
+            self._hbuf.append(data)
+
+
+def classify(heading: str, rows: list) -> str:
+    h = squash(heading)
+    if "سودوزیان" in h and "جامع" in h:
+        return "comprehensive"
+    if "سودوزیان" in h:
+        return "income"
+    if "ترازنامه" in h or "وضعیتمالی" in h:
+        return "balance"
+    if "جریانوجه" in h or "جریانهاینقدی" in h:
+        return "cashflow"
+    if "تغییراتدرحقوق" in h:
+        return "equity"
+
+    labels = [squash(r[0]) for r in rows if r and r[0]]
+    header = next((r for r in rows if r and squash(r[0]) == "شرح"), [])
+    header_keys = [squash(c) for c in header]
+    if any(l.startswith("سایراقلامسودوزیانجامع") for l in labels):
+        return "comprehensive"
+    if any(l.startswith("داراییهایغیرجاری") for l in labels):
+        return "balance"
+    if any(l.startswith("جریانهاینقدیحاصلازفعالیت") for l in labels):
+        return "cashflow"
+    if "صرفسهام" in header_keys and "سرمایه" in header_keys:
+        return "equity"
+    if any(l.startswith("درآمدهایعملیاتی") for l in labels) or any(
+        l.startswith(("سود(زیان)خالص", "سودهرسهم")) for l in labels
+    ):
+        return "income"
+    if rows and max(len(r) for r in rows) <= 1:
+        return "explanation"
+    return "other"
+
+
+def extract_lines(rows: list) -> list[dict]:
+    """Rows after the 'شرح' header -> lines with up to 3 value columns + % change."""
+    hi = next((i for i, r in enumerate(rows) if r and squash(r[0]) == "شرح"), None)
+    if hi is None:
+        return []
+    header = rows[hi]
+    pct_idx = next((j for j, c in enumerate(header) if squash(c).startswith("درصدتغییر")), None)
+    value_idx = [j for j in range(1, len(header)) if j != pct_idx]
+
+    lines, section = [], ""
+    for r in rows[hi + 1:]:
+        cells = list(r) + [""] * (len(header) - len(r))
+        label = cells[0]
+        nonempty = [c for c in cells if c]
+        if not nonempty:
+            continue
+        if all(squash(c) in AUDIT_MARKERS for c in nonempty):
+            continue
+        if not any(cells[1:]):          # label only -> section heading
+            section = label
+            continue
+        if not label:
+            continue
+        vals = [parse_number(cells[j]) for j in value_idx][:3]
+        vals += [None] * (3 - len(vals))
+        lines.append(
+            {
+                "order": len(lines),
+                "section": section,
+                "label": label,
+                "label_key": squash(label),
+                "v1": vals[0], "v2": vals[1], "v3": vals[2],
+                "pct_change": parse_number(cells[pct_idx]) if pct_idx is not None else None,
+            }
+        )
+    return lines
+
+
+TYPED_KINDS = {"income", "comprehensive", "balance", "cashflow"}
+
+
+def parse_html_excel(text: str) -> list[dict]:
+    p = _TableCollector()
+    p.feed(text)
+    out = []
+    for t in p.tables:
+        rows = [r for r in t["rows"] if any(r)]
+        if not rows:
+            continue
+        kind = classify(t["heading"], rows)
+        header = next((r for r in rows if r and squash(r[0]) == "شرح"), [])
+        out.append(
+            {
+                "order": len(out),
+                "heading": t["heading"],
+                "kind": kind,
+                "headers": header,
+                "rows": rows,
+                "lines": extract_lines(rows) if kind in TYPED_KINDS else [],
+            }
+        )
+    return out

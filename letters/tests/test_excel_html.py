@@ -1,0 +1,137 @@
+"""Tests use a SYNTHETIC html reproducing the structure printed from a real ن-10 file
+(Arabic ي letters, Persian digits, parentheses for negatives, '--', ZWNJ/soft hyphens, colspan rows).
+Real files may differ in details; parse_excels --show on real files is the real check.
+"""
+import tempfile
+from decimal import Decimal
+
+from django.core.files.base import ContentFile
+from django.test import TestCase, override_settings
+
+from letters.excel_html import classify, parse_html_excel, parse_number, squash
+from letters.models import Letter, StatementLine, StatementTable
+from letters.services import parse_letter
+
+HEAD = '<tr><th>شرح</th><th>دوره منتهي به ۱۴۰۵/۰۶/۳۱</th><th>تجديد ارائه شده دوره منتهي به ۱۴۰۴/۰۶/۳۱</th><th>تجديد ارائه شده دوره منتهي به ۱۴۰۴/۱۲/۲۹</th><th>درصد تغيير</th></tr>'
+AUD = '<tr><td></td><td>حسابرسی شده</td><td>حسابرسی شده</td><td>حسابرسی شده</td><td></td></tr>'
+
+HTML = f"""
+<html xmlns:x="urn:schemas-microsoft-com:office:excel"><head><meta name="Excel Workbook Frameset"></head><body>
+<html><body><div>
+<h3>صورت سود و زيان</h3>
+<table>{HEAD}{AUD}
+<tr><td colspan="5">عمليات در حال تداوم:</td></tr>
+<tr><td>درآمدهاي عملياتي</td><td>۳۸,۲۳۱,۱۳۳</td><td>۳۶,۲۵۹,۵۸۸</td><td>۱۰۳,۰۹۸,۷۰۵</td><td>۵</td></tr>
+<tr><td>بهاى تمام شده درآمدهاي عملياتي</td><td>(۲۱,۰۶۵,۶۱۲)</td><td>(۳۳,۶۶۱,۰۷۲)</td><td>(۸۸,۶۴۷,۷۵۰)</td><td>۳۷</td></tr>
+</table>
+<table><tr><td>دلايل تغييرات اطلاعات واقعي دو</td></tr><tr><td>رشد بالای ۳۰ درصد سود عملیاتی</td></tr></table>
+<table>{HEAD}{AUD}
+<tr><td>سود(زيان) خالص</td><td>۲۶۵,۳۶۴</td><td>(۳۲۰,۱۲۶)</td><td>۳,۰۳۴,۸۷۹</td><td>--</td></tr>
+<tr><td colspan="5">ساير اقلام سود و زيان جامع که بعدا به سود و زيان تجديد طبقه بندي نمي‌شود</td></tr>
+<tr><td>مازاد تجديد ارزيابي دارايي‌هاي</td><td>۰</td><td>۰</td><td>۰</td><td></td></tr>
+</table>
+<table>
+<tr><th>شرح</th><th>به تاريخ ۱۴۰۵/۰۶/۳۱</th><th>تجديد ارائه شده به تاريخ ۱۴۰۴/۱۲/۲۹</th><th>تجديد ارائه شده به تاريخ ۱۴۰۴/۰۱/۰۱</th><th>درصد تغيير</th></tr>{AUD}
+<tr><td colspan="5">دارايي‌ها</td></tr>
+<tr><td colspan="5">دارايي‌هاي غيرجاري</td></tr>
+<tr><td>دارايي‌هاي ثابت مشهود</td><td>۵۹,۲۸۹,۳۷۱</td><td>۵۹,۲۵۴,۶۶۰</td><td>۵۸,۶۶۸,۴۸۵</td><td>۰</td></tr>
+</table>
+<table>{HEAD}{AUD}
+<tr><td colspan="5">جريان\u00adهاي نقدي حاصل از فعاليت\u200cهاي عملياتي:</td></tr>
+<tr><td>نقد حاصل از عمليات</td><td>(۸,۰۵۲,۴۴۳)</td><td>(۱۳,۰۹۱,۹۷۰)</td><td>(۳۳,۰۹۸,۲۷۹)</td><td>۳۸</td></tr>
+<tr><td>پرداخت\u200cهاي نقدي بابت ماليات بر درآمد</td><td>(۲۲,۷۲۷)</td><td>۰</td><td>(۲۷۲,۷۸۴)</td><td>--</td></tr>
+</table>
+<table>
+<tr><th>شرح</th><th>سرمايه</th><th>افزايش سرمايه در جريان</th><th>صرف سهام</th></tr>
+<tr><td>مانده در ۱۴۰۴/۰۱/۰۱</td><td>۵۵,۷۲۷,۹۷۲</td><td>۰</td><td>۰</td></tr>
+</table>
+</div></body></html></body></html>
+"""
+
+EMPTY_REPORT = "<html><head></head><body><div><hr><h3>گزارش فعالیت ماهانه</h3><hr><br><head></head><body></body></div></body></html>"
+
+
+class NumberTests(TestCase):
+    def test_numbers(self):
+        self.assertEqual(parse_number("۳۸,۲۳۱,۱۳۳"), Decimal("38231133"))
+        self.assertEqual(parse_number("(۲۱,۰۶۵,۶۱۲)"), Decimal("-21065612"))
+        self.assertEqual(parse_number("۰"), Decimal("0"))
+        self.assertEqual(parse_number("۱۲٫۵"), Decimal("12.5"))
+        self.assertIsNone(parse_number("--"))
+        self.assertIsNone(parse_number(""))
+        self.assertIsNone(parse_number("abc"))
+
+    def test_squash_ignores_zwnj_and_soft_hyphen(self):
+        self.assertEqual(squash("جريان\u00adهاي نقدي"), squash("جریان‌های نقدی"))
+
+
+class ParseHtmlTests(TestCase):
+    def setUp(self):
+        self.tables = parse_html_excel(HTML)
+
+    def test_kinds_in_order(self):
+        self.assertEqual(
+            [t["kind"] for t in self.tables],
+            ["income", "explanation", "comprehensive", "balance", "cashflow", "equity"],
+        )
+
+    def test_income_lines(self):
+        lines = self.tables[0]["lines"]
+        self.assertEqual(len(lines), 2)           # section row and audit row are not lines
+        a, b = lines
+        self.assertEqual(a["label_key"], squash("درآمدهای عملیاتی"))
+        self.assertEqual((a["v1"], a["v2"], a["v3"], a["pct_change"]), (Decimal("38231133"), Decimal("36259588"), Decimal("103098705"), Decimal("5")))
+        self.assertEqual(a["section"], "عملیات در حال تداوم:")
+        self.assertEqual(b["v1"], Decimal("-21065612"))
+
+    def test_comprehensive_detected_by_content(self):
+        t = self.tables[2]
+        self.assertEqual(t["heading"], "")
+        self.assertIsNone(t["lines"][0]["pct_change"])  # '--'
+
+    def test_balance_and_cashflow(self):
+        bal = self.tables[3]["lines"][0]
+        self.assertEqual(squash(bal["section"]), squash("دارایی‌های غیرجاری"))
+        self.assertEqual(bal["v3"], Decimal("58668485"))
+        cf = self.tables[4]["lines"]
+        self.assertEqual(cf[0]["v1"], Decimal("-8052443"))
+        self.assertIsNone(cf[1]["pct_change"])
+
+    def test_equity_kept_raw_only(self):
+        t = self.tables[5]
+        self.assertEqual(t["lines"], [])
+        self.assertEqual(len(t["rows"]), 2)
+
+    def test_empty_report_has_no_tables(self):
+        self.assertEqual(parse_html_excel(EMPTY_REPORT), [])
+
+    def test_classify_by_heading(self):
+        self.assertEqual(classify("ترازنامه", [["x"]]), "balance")
+
+
+class ParseLetterTests(TestCase):
+    def make_letter(self, content: bytes):
+        l = Letter.objects.create(
+            tracing_no=1, symbol="x", company_name="x", title="t", published_at="2026-12-03T10:00:00Z", raw={}
+        )
+        l.excel_file.save("1.html", ContentFile(content), save=True)
+        return l
+
+    def test_parse_letter_idempotent(self):
+        with tempfile.TemporaryDirectory() as d, override_settings(MEDIA_ROOT=d):
+            l = self.make_letter(HTML.encode("utf-8"))
+            r = parse_letter(l)
+            self.assertEqual(r["tables"], 6)
+            self.assertEqual(r["lines"], 2 + 2 + 1 + 2)  # income, comprehensive(1 line + section), balance, cashflow
+            r2 = parse_letter(l)
+            self.assertEqual(StatementTable.objects.count(), 6)
+            self.assertEqual(StatementLine.objects.count(), r2["lines"])
+            l.refresh_from_db()
+            self.assertIsNotNone(l.parsed_at)
+
+    def test_empty_report_marks_parsed(self):
+        with tempfile.TemporaryDirectory() as d, override_settings(MEDIA_ROOT=d):
+            l = self.make_letter(EMPTY_REPORT.encode("utf-8"))
+            self.assertEqual(parse_letter(l), {"tables": 0, "lines": 0})
+            l.refresh_from_db()
+            self.assertIsNotNone(l.parsed_at)

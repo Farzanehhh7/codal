@@ -39,6 +39,7 @@ class Letter(models.Model):
     )
     excel_file = models.FileField(upload_to="excel/", blank=True)
     first_seen_at = models.DateTimeField(auto_now_add=True)
+    parsed_at = models.DateTimeField(null=True, blank=True)  # when the Excel/HTML was parsed
 
     class Meta:
         ordering = ["-published_at"]
@@ -46,3 +47,50 @@ class Letter(models.Model):
 
     def __str__(self):
         return f"{self.tracing_no} {self.symbol} {self.letter_code}"
+
+
+class StatementTable(models.Model):
+    """One table from a letter's Excel/HTML file, stored raw (rows as strings) plus its detected kind."""
+
+    class Kind(models.TextChoices):
+        INCOME = "income", "income"
+        COMPREHENSIVE = "comprehensive", "comprehensive"
+        BALANCE = "balance", "balance"
+        CASHFLOW = "cashflow", "cashflow"
+        EQUITY = "equity", "equity"
+        EXPLANATION = "explanation", "explanation"
+        OTHER = "other", "other"
+
+    letter = models.ForeignKey(Letter, on_delete=models.CASCADE, related_name="tables")
+    order = models.PositiveSmallIntegerField()
+    kind = models.CharField(max_length=16, choices=Kind.choices, db_index=True)
+    heading = models.CharField(max_length=300, blank=True)
+    headers = models.JSONField(default=list)
+    rows = models.JSONField(default=list)
+
+    class Meta:
+        ordering = ["letter_id", "order"]
+        constraints = [models.UniqueConstraint(fields=["letter", "order"], name="uniq_letter_table_order")]
+
+
+class StatementLine(models.Model):
+    """One numeric line (e.g. درآمدهای عملیاتی) of an income/balance/cash-flow table.
+
+    v1..v3 are the first three value columns in the file (current period, then the restated
+    comparatives); their meaning is in StatementTable.headers.
+    """
+
+    table = models.ForeignKey(StatementTable, on_delete=models.CASCADE, related_name="lines")
+    letter = models.ForeignKey(Letter, on_delete=models.CASCADE, related_name="lines")
+    kind = models.CharField(max_length=16, db_index=True)
+    order = models.PositiveSmallIntegerField()
+    section = models.CharField(max_length=400, blank=True)
+    label = models.CharField(max_length=400)
+    label_key = models.CharField(max_length=400, db_index=True)  # label without spaces/ZWNJ
+    v1 = models.DecimalField(max_digits=28, decimal_places=4, null=True)
+    v2 = models.DecimalField(max_digits=28, decimal_places=4, null=True)
+    v3 = models.DecimalField(max_digits=28, decimal_places=4, null=True)
+    pct_change = models.DecimalField(max_digits=16, decimal_places=4, null=True)
+
+    class Meta:
+        ordering = ["table_id", "order"]

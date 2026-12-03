@@ -1,6 +1,10 @@
 import logging
 
-from .models import Letter
+from django.db import transaction
+from django.utils import timezone
+
+from .excel_html import parse_html_excel
+from .models import Letter, StatementLine, StatementTable
 from .parsing import item_to_fields
 
 log = logging.getLogger(__name__)
@@ -37,3 +41,35 @@ def sync_latest(client, max_pages=5, stop_after_empty_pages=2) -> dict:
         if empty_streak >= stop_after_empty_pages:
             break
     return {"pages": pages, "new": total_new}
+
+
+class UnsupportedFormat(Exception):
+    pass
+
+
+def parse_letter(letter) -> dict:
+    """Parse letter.excel_file (Codal's HTML-Excel) into StatementTable/StatementLine. Idempotent."""
+    if not letter.excel_file:
+        raise ValueError(f"letter {letter.tracing_no} has no excel_file")
+    with letter.excel_file.open("rb") as f:
+        raw = f.read()
+    if raw[:2] == b"PK":
+        raise UnsupportedFormat("real .xlsx file; this parser handles Codal's HTML-Excel only")
+    tables = parse_html_excel(raw.decode("utf-8", errors="replace"))
+    n_lines = 0
+    with transaction.atomic():
+        letter.tables.all().delete()  # cascades to lines
+        for t in tables:
+            st = StatementTable.objects.create(
+                letter=letter, order=t["order"], kind=t["kind"], heading=t["heading"][:300],
+                headers=t["headers"], rows=t["rows"],
+            )
+            lines = [
+                StatementLine(table=st, letter=letter, kind=t["kind"], **{**ln, "label": ln["label"][:400], "label_key": ln["label_key"][:400], "section": ln["section"][:400]})
+                for ln in t["lines"]
+            ]
+            StatementLine.objects.bulk_create(lines)
+            n_lines += len(lines)
+        letter.parsed_at = timezone.now()
+        letter.save(update_fields=["parsed_at"])
+    return {"tables": len(tables), "lines": n_lines}

@@ -6,6 +6,7 @@ from django.core.files.base import ContentFile
 
 from .client import CodalClient, CodalFlagged, CodalRateLimited
 from .models import Letter
+from .services import parse_letter
 from .services import sync_latest as _sync_latest
 
 log = logging.getLogger(__name__)
@@ -27,7 +28,10 @@ def sync_latest(max_pages=5):
 
 @shared_task(autoretry_for=(CodalRateLimited,), retry_backoff=600, max_retries=3)
 def download_pending_excels(limit=20):
-    """Download Excel files for selected letter codes (see CODAL_EXCEL_LETTER_CODES)."""
+    """Download the 'Excel' of selected letter codes and parse it (see CODAL_EXCEL_LETTER_CODES).
+
+    NOTE: Codal serves an HTML document labelled as Excel, so we store it as .html.
+    """
     client = CodalClient()
     qs = Letter.objects.filter(
         detail_status=Letter.DetailStatus.PENDING,
@@ -38,7 +42,8 @@ def download_pending_excels(limit=20):
     for letter in qs:
         try:
             content = client.download(letter.excel_url)
-            letter.excel_file.save(f"{letter.tracing_no}.xlsx", ContentFile(content), save=False)
+            ext = "xlsx" if content[:2] == b"PK" else "html"
+            letter.excel_file.save(f"{letter.tracing_no}.{ext}", ContentFile(content), save=False)
             letter.detail_status = Letter.DetailStatus.DONE
             done += 1
         except CodalRateLimited:
@@ -47,6 +52,11 @@ def download_pending_excels(limit=20):
             log.exception("excel download failed for %s", letter.tracing_no)
             letter.detail_status = Letter.DetailStatus.FAILED
         letter.save()
+        if letter.detail_status == Letter.DetailStatus.DONE:
+            try:
+                parse_letter(letter)
+            except Exception:
+                log.exception("parsing failed for %s", letter.tracing_no)
     # letters we never download details for
     Letter.objects.filter(detail_status=Letter.DetailStatus.PENDING).exclude(
         letter_code__in=settings.CODAL_EXCEL_LETTER_CODES

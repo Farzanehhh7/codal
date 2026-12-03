@@ -3,6 +3,7 @@
 دریافت افزایشی اطلاعیه‌های کدال (codal.ir) در Django + Celery.
 
 ## وضعیت (صادقانه)
+- ✅ روی کدال واقعی تأیید شد: sync (۲۰ رکورد/صفحه) و دانلود فایل‌ها.
 - ✅ تست‌شده با داده‌ی نمونه: پارس تاریخ شمسی، نرمال‌سازی ارقام فارسی، پارس عنوان (اصلاحیه/تلفیقی/حسابرسی)، ذخیره‌ی بدون تکرار، منطق توقف sync.
 - ⚠️ **تست‌نشده روی کدال واقعی:** `letters/client.py` (آدرس و پارامترهای درخواست) و دانلود Excel. باید روی سیستم خودت (IP ایران) امتحان بشه.
   آدرس/پارامترها رو با تب Network مرورگر مقایسه کن و در صورت فرق، `.env` (`CODAL_SEARCH_URL`) و `DEFAULT_PARAMS` رو اصلاح کن.
@@ -33,8 +34,16 @@ celery -A config beat -l info
 - `letters/tasks.py` — تسک‌های Celery (sync هر ۵ دقیقه، دانلود Excel برای `ن-10/ن-30/ن-31`)
 - `letters/models.py` — مدل `Letter` (+ فیلد `raw` برای پارس مجدد)
 
-## قدم بعد
-پارس فایل‌های Excel صورت‌های مالی به جدول اقلام (سود و زیان، ترازنامه، جریان نقد) — ساختار شیت‌ها لازم است.
+## فایل «Excel» کدال در واقع HTML است
+کدال به‌جای `.xlsx` یک سند HTML (Excel Workbook Frameset) می‌دهد؛ پس با `openpyxl` خوانده نمی‌شود. `letters/excel_html.py` جدول‌ها را پارس می‌کند:
+- هر جدول در `StatementTable` (ردیف‌های خام + نوع: income / comprehensive / balance / cashflow / equity / explanation / other)
+- خطوط عددی چهار جدول اصلی در `StatementLine` (`v1..v3` ستون‌های مقدار، `pct_change` درصد تغییر؛ معنی ستون‌ها در `StatementTable.headers`)
+
+```bash
+python manage.py migrate
+python manage.py parse_excels --show --limit 3
+```
+نوع جدول‌ها با عنوان (h3) و در غیاب آن با محتوا تشخیص داده می‌شود؛ روی فایل‌های واقعی با `--show` بررسی کن.
 
 ## نکات
 - نرخ درخواست پایین نگه دار؛ بعد از 429 یا `IsAttacker=true` متوقف شو.
