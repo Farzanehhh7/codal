@@ -208,3 +208,20 @@ class NonFiniteTests(TestCase):
         line = parse_html_excel(html)[0]["lines"][0]
         self.assertEqual(line["v1"], Decimal("10"))
         self.assertIsNone(line["pct_change"])
+
+
+class LabelStatsCommandTests(TestCase):
+    def test_runs_and_counts_letters(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        from letters.models import StatementTable
+
+        for no in (11, 12):
+            l = Letter.objects.create(tracing_no=no, symbol="x", company_name="x", title="t", published_at="2026-12-03T10:00:00Z", raw={})
+            t = StatementTable.objects.create(letter=l, order=0, kind="income", rows=[])
+            StatementLine.objects.create(table=t, letter=l, kind="income", order=0, label="درآمدهای عملیاتی", label_key="درآمدهایعملیاتی")
+        out = StringIO()
+        call_command("label_stats", "--kind", "income", stdout=out)
+        self.assertIn("2/2", out.getvalue())
