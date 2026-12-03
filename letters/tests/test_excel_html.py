@@ -132,7 +132,7 @@ class ParseLetterTests(TestCase):
     def test_empty_report_marks_parsed(self):
         with tempfile.TemporaryDirectory() as d, override_settings(MEDIA_ROOT=d):
             l = self.make_letter(EMPTY_REPORT.encode("utf-8"))
-            self.assertEqual(parse_letter(l), {"tables": 0, "lines": 0, "unit": None})
+            self.assertEqual(parse_letter(l), {"tables": 0, "lines": 0, "unit": None, "unit_source": "", "snapshots": 0})
             l.refresh_from_db()
             self.assertIsNotNone(l.parsed_at)
 
@@ -225,3 +225,29 @@ class LabelStatsCommandTests(TestCase):
         out = StringIO()
         call_command("label_stats", "--kind", "income", stdout=out)
         self.assertIn("2/2", out.getvalue())
+
+
+class AuditStatusTests(TestCase):
+    def test_audit_status_per_column(self):
+        aud = "<tr><td>حسابرسی نشده</td><td>حسابرسی شده</td><td>حسابرسی شده</td></tr>"  # header 'شرح' spans two rows
+        html = f"<h3>صورت سود و زيان تلفیقی</h3><table>{HEAD}{aud}<tr><td>درآمدهاي عملياتي</td><td>۱</td><td>۲</td><td>۳</td><td>۴</td></tr></table>"
+        t = parse_html_excel(html)[0]
+        self.assertEqual(t["audit"], ["unaudited", "audited", "audited"])
+        self.assertEqual(len(t["lines"]), 1)
+
+    def test_audit_status_with_blank_label_cell(self):
+        t = parse_html_excel(f"<table>{HEAD}{AUD}<tr><td>درآمدهاي عملياتي</td><td>۱</td><td>۲</td><td>۳</td><td>۴</td></tr></table>")[0]
+        self.assertEqual(t["audit"], ["audited"] * 3)
+
+    def test_no_audit_row(self):
+        t = parse_html_excel(f"<table>{HEAD}<tr><td>درآمدهاي عملياتي</td><td>۱</td><td>۲</td><td>۳</td><td>۴</td></tr></table>")[0]
+        self.assertEqual(t["audit"], [])
+
+
+class CashflowHeadingTests(TestCase):
+    def test_both_cashflow_headings(self):
+        self.assertEqual(classify("جریان وجوه نقد", [["x"]]), "cashflow")
+        self.assertEqual(classify("صورت جریان های نقدی تلفیقی", [["x"]]), "cashflow")
+
+    def test_portfolio_headings_are_not_cashflow(self):
+        self.assertEqual(classify("درآمد سود سهام محقق شده", [["x", "y"]]), "other")

@@ -76,3 +76,32 @@ class StoreTests(TestCase):
         result = sync_latest(c, max_pages=10, stop_after_empty_pages=2)
         self.assertEqual(result["new"], 5)
         self.assertEqual(c.calls, 3)  # page1 new, page2 empty, page3 empty -> stop
+
+
+class SubjectAndPeriodTests(TestCase):
+    def test_subsidiary_statements_are_detected(self):
+        r = parse_title("اطلاعات و صورت‌های مالی میاندوره‌ای  دوره ۶ ماهه منتهی به  ۱۴۰۵/۰۶/۳۱ (حسابرسی شده) (شرکت نوردولوله پروفیل سپاهان)")
+        self.assertEqual(r["subject_company"], "شرکت نوردولوله پروفیل سپاهان")
+        self.assertIs(r["is_audited"], True)
+
+    def test_own_statements_have_no_subject(self):
+        r = parse_title("اطلاعات و صورت‌های مالی میاندوره‌ای تلفیقی دوره ۶ ماهه منتهی به  ۱۴۰۵/۰۶/۳۱ (حسابرسی شده)")
+        self.assertEqual(r["subject_company"], "")
+
+    def test_non_statement_titles_never_get_a_subject(self):
+        r = parse_title("افشای اطلاعات بااهمیت - (سایر اطلاعات بااهمیت - تعهدپذیره نویسی) منتهی به سال مالی ۱۴۰۵/۱۲/۲۹")
+        self.assertEqual(r["subject_company"], "")
+
+    def test_amendment_parenthesis_is_not_a_subject(self):
+        self.assertEqual(parse_title("اطلاعات و صورت‌های مالی سالانه (اصلاحیه)")["subject_company"], "")
+
+    def test_annual_title_gives_12_months(self):
+        r = parse_title("اطلاعات و صورت‌های مالی سال مالی منتهی به ۱۴۰۵/۰۶/۳۱ (حسابرسی شده)")
+        self.assertEqual((r["period_months"], r["period_end_jalali"]), (12, "1405/06/31"))
+
+
+class AnnualSubjectTests(TestCase):
+    def test_annual_title_of_subsidiary(self):
+        r = parse_title("صورت‌های مالی سال مالی منتهی به ۱۴۰۵/۰۶/۳۱ (حسابرسی شده) (شرکت زیرمجموعه الف)")
+        self.assertEqual(r["subject_company"], "شرکت زیرمجموعه الف")
+        self.assertEqual(r["period_months"], 12)

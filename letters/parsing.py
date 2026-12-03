@@ -29,11 +29,26 @@ def extract_serial(url: str) -> str:
 
 
 _PERIOD = re.compile(r"دوره\s*(\d+)\s*ماهه\s*منتهی\s*به\s*(\d{4}/\d{2}/\d{2})")
+_YEAR = re.compile(r"سال\s*مالی\s*منتهی\s*به\s*(\d{4}/\d{2}/\d{2})")
+_PAREN = re.compile(r"\(([^()]*)\)")
+_NOT_SUBJECT = {"حسابرسیشده", "حسابرسینشده", "اصلاحیه"}
+_SUBJECT_PREFIXES = ("شرکت", "صندوق", "بانک", "موسسه", "مؤسسه", "گروه")
+
+
+def subject_company(title: str) -> str:
+    """Statements filed under a parent's symbol but belonging to another company end with «(شرکت X)»."""
+    t = norm(title)
+    if not t.startswith(("اطلاعات و صورت", "صورت")):
+        return ""
+    cands = [c.strip() for c in _PAREN.findall(t) if re.sub(r"\s+", "", c) not in _NOT_SUBJECT]
+    cands = [c for c in cands if c.startswith(_SUBJECT_PREFIXES)]
+    return cands[-1] if cands else ""
 
 
 def parse_title(title: str) -> dict:
     t = norm(title)
     m = _PERIOD.search(t)
+    y = None if m else _YEAR.search(t)
     if "حسابرسی نشده" in t:
         audited = False
     elif "حسابرسی شده" in t:
@@ -44,8 +59,9 @@ def parse_title(title: str) -> dict:
         "is_amendment": "اصلاحیه" in t,
         "is_consolidated": "تلفیقی" in t,
         "is_audited": audited,
-        "period_months": int(m.group(1)) if m else None,
-        "period_end_jalali": m.group(2) if m else "",
+        "period_months": int(m.group(1)) if m else (12 if y else None),
+        "period_end_jalali": m.group(2) if m else (y.group(1) if y else ""),
+        "subject_company": subject_company(title),
     }
 
 

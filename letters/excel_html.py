@@ -136,7 +136,7 @@ def classify(heading: str, rows: list) -> str:
         return "income"
     if "ترازنامه" in h or "وضعیتمالی" in h:
         return "balance"
-    if "جریانوجه" in h or "جریانهاینقدی" in h:
+    if "جریان" in h and "نقد" in h:   # «جریان‌های نقدی» and «جریان وجوه نقد»
         return "cashflow"
     if "تغییراتدرحقوق" in h:
         return "equity"
@@ -173,6 +173,24 @@ def classify(heading: str, rows: list) -> str:
 def _pct(cell):
     d = parse_number(cell)
     return d if d is not None and abs(d) < Decimal(10) ** 11 else None  # fits DecimalField(16, 4)
+
+
+_AUDIT_STATUS = {"حسابرسیشده": "audited", "حسابرسینشده": "unaudited"}
+
+
+def extract_audit(rows: list) -> list:
+    """Per value column audit status, from the row under the header (e.g. ['unaudited','audited','audited']).
+
+    Codal prints «حسابرسی شده/نشده» under each column; the letter title can disagree with it.
+    """
+    hi = next((i for i, r in enumerate(rows) if r and squash(r[0]) == "شرح"), None)
+    if hi is None:
+        return []
+    for r in rows[hi + 1: hi + 4]:
+        cells = [c for c in r if c]
+        if cells and all(squash(c) in _AUDIT_STATUS for c in cells):
+            return [_AUDIT_STATUS[squash(c)] for c in cells]
+    return []
 
 
 def extract_lines(rows: list) -> list[dict]:
@@ -252,6 +270,7 @@ def parse_html_excel(text: str) -> list[dict]:
                 "is_consolidated": "تلفیقی" in squash(t["heading"]),
                 "headers": header,
                 "rows": rows,
+                "audit": extract_audit(rows) if kind in TYPED_KINDS else [],
                 "lines": extract_lines(rows) if kind in TYPED_KINDS else [],
             }
         )

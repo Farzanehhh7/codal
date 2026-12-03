@@ -32,6 +32,7 @@ class Letter(models.Model):
     is_audited = models.BooleanField(null=True)
     period_months = models.PositiveSmallIntegerField(null=True, blank=True)
     period_end_jalali = models.CharField(max_length=10, blank=True)
+    subject_company = models.CharField(max_length=255, blank=True)  # statements of ANOTHER company filed under this symbol
 
     raw = models.JSONField()  # original item, so we can re-parse later without refetching
     detail_status = models.CharField(
@@ -41,7 +42,8 @@ class Letter(models.Model):
     first_seen_at = models.DateTimeField(auto_now_add=True)
     parsed_at = models.DateTimeField(null=True, blank=True)  # when the Excel/HTML was parsed
     unit_text = models.CharField(max_length=40, blank=True)   # e.g. «میلیون ریال» (from the file's own note)
-    unit_rials = models.BigIntegerField(null=True, blank=True)  # rials per 1 unit of the amounts; None if the note was not found
+    unit_rials = models.BigIntegerField(null=True, blank=True)  # rials per 1 unit of the amounts; None if unknown
+    unit_source = models.CharField(max_length=10, blank=True)  # 'file' = note found in the file, 'assumed' = default, '' = unknown
 
     class Meta:
         ordering = ["-published_at"]
@@ -72,6 +74,7 @@ class StatementTable(models.Model):
     heading = models.CharField(max_length=300, blank=True)
     is_consolidated = models.BooleanField(default=False)  # heading says «تلفیقی»; one letter can hold both
     headers = models.JSONField(default=list)
+    audit = models.JSONField(default=list)  # per value column: 'audited' / 'unaudited' (as printed under the header)
     rows = models.JSONField(default=list)
 
     class Meta:
@@ -101,3 +104,56 @@ class StatementLine(models.Model):
 
     class Meta:
         ordering = ["table_id", "order"]
+
+
+class FinancialSnapshot(models.Model):
+    """Key figures and ratios of one letter's statements (consolidated and standalone kept apart).
+
+    Money fields are normalised to MILLION RIALS using the letter's unit, so companies are comparable.
+    """
+
+    class EntityType(models.TextChoices):
+        OPERATING = "operating", "operating"  # has operating revenue and gross profit
+        FUND = "fund", "fund"                 # investment fund (net asset statements)
+        OTHER = "other", "other"              # holding / bank / insurer / investment company ...
+
+    letter = models.ForeignKey(Letter, on_delete=models.CASCADE, related_name="snapshots")
+    is_consolidated = models.BooleanField(db_index=True)
+    symbol = models.CharField(max_length=64, db_index=True)
+    published_at = models.DateTimeField(db_index=True)
+    period_months = models.PositiveSmallIntegerField(null=True)
+    period_end_jalali = models.CharField(max_length=10, blank=True)
+    entity_type = models.CharField(max_length=10, choices=EntityType.choices, db_index=True)
+    subject_company = models.CharField(max_length=255, blank=True, db_index=True)  # non-empty: NOT the symbol's own statements
+    unit_assumed = models.BooleanField(default=False)
+    current_audited = models.BooleanField(null=True)  # status printed for the current-period column (not the title)
+
+    _m = dict(max_digits=28, decimal_places=4, null=True)
+    revenue = models.DecimalField(**_m)
+    cogs = models.DecimalField(**_m)
+    gross_profit = models.DecimalField(**_m)
+    operating_profit = models.DecimalField(**_m)
+    finance_cost = models.DecimalField(**_m)
+    net_income = models.DecimalField(**_m)
+    total_assets = models.DecimalField(**_m)
+    current_assets = models.DecimalField(**_m)
+    total_liabilities = models.DecimalField(**_m)
+    current_liabilities = models.DecimalField(**_m)
+    equity = models.DecimalField(**_m)
+    cash = models.DecimalField(**_m)
+    prev_revenue = models.DecimalField(**_m)      # same period last year (column 2)
+    prev_net_income = models.DecimalField(**_m)
+
+    _r = dict(max_digits=18, decimal_places=4, null=True)
+    gross_margin = models.DecimalField(**_r)
+    operating_margin = models.DecimalField(**_r)
+    net_margin = models.DecimalField(**_r)
+    current_ratio = models.DecimalField(**_r)
+    debt_ratio = models.DecimalField(**_r)        # total liabilities / total assets
+    equity_ratio = models.DecimalField(**_r)      # equity / total assets
+    revenue_growth = models.DecimalField(**_r)    # (v1 - v2) / |v2|, same convention as Codal's % column
+    net_income_growth = models.DecimalField(**_r)
+
+    class Meta:
+        ordering = ["-published_at", "symbol"]
+        constraints = [models.UniqueConstraint(fields=["letter", "is_consolidated"], name="uniq_snapshot_letter_scope")]
