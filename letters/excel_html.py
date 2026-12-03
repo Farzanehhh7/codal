@@ -51,6 +51,7 @@ class _TableCollector(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.tables, self.stack = [], []
         self.heading, self._in_heading, self._hbuf = "", False, []
+        self._skip = 0  # >0 while inside <style>/<script>
 
     def _close_cell(self):
         if not self.stack:
@@ -72,6 +73,9 @@ class _TableCollector(HTMLParser):
             t["row"] = None
 
     def handle_starttag(self, tag, attrs):
+        if tag in ("style", "script"):
+            self._skip += 1
+            return
         if tag in self.HEADINGS:
             self._in_heading, self._hbuf = True, []
         elif tag == "table":
@@ -96,6 +100,9 @@ class _TableCollector(HTMLParser):
             self.stack[-1]["cell"].append(" ")
 
     def handle_endtag(self, tag):
+        if tag in ("style", "script"):
+            self._skip = max(0, self._skip - 1)
+            return
         if tag in self.HEADINGS:
             if self._in_heading:
                 self.heading = clean_text("".join(self._hbuf))
@@ -109,6 +116,8 @@ class _TableCollector(HTMLParser):
             self.stack.pop()
 
     def handle_data(self, data):
+        if self._skip:
+            return
         if self.stack and self.stack[-1]["cell"] is not None:
             self.stack[-1]["cell"].append(data)
         elif self._in_heading:
@@ -127,6 +136,14 @@ def classify(heading: str, rows: list) -> str:
         return "cashflow"
     if "تغییراتدرحقوق" in h:
         return "equity"
+
+    first_keys = [squash(c) for c in rows[0]] if rows else []
+    if any("نامعضوحقیقی" in k for k in first_keys):
+        return "board"
+    if "نمادشرکت" in first_keys and "نامشرکت" in first_keys:
+        return "subsidiaries"
+    if "نوعگروهیامحصول" in first_keys:
+        return "sales_stats"
 
     labels = [squash(r[0]) for r in rows if r and r[0]]
     header = next((r for r in rows if r and squash(r[0]) == "شرح"), [])

@@ -157,3 +157,16 @@ class RealWorldQuirksTests(TestCase):
         self.assertFalse(b["is_consolidated"])
         self.assertEqual(a["lines"][0]["v1"], Decimal("1"))
         self.assertEqual(b["lines"][0]["v1"], Decimal("5"))
+
+
+class MoreKindsTests(TestCase):
+    def test_style_text_is_ignored(self):
+        html = "<table><tr><td><style>.label { font-size: 8pt; }</style>اطلاعات نمای</td></tr></table>"
+        self.assertEqual(parse_html_excel(html)[0]["rows"], [["اطلاعات نمای"]])
+
+    def test_board_subsidiaries_sales_kinds(self):
+        board = "<table><tr><td>نام عضو حقیقی یا حقوقی قدیم هیئت مدیره</td><td>سمت</td></tr><tr><td>الف</td><td>رئیس</td></tr></table>"
+        subs = "<table><tr><td>نماد شرکت</td><td>نام شرکت</td></tr><tr><td>خکاوه1</td><td>خدمات فنی</td></tr></table>"
+        sales = "<table><tr><td>نوع گروه یا محصول</td><td>واحد</td><td>واقعی</td></tr><tr><td>کامیونت</td><td>دستگاه</td><td>118</td></tr></table>"
+        kinds = [t["kind"] for t in parse_html_excel(board + subs + sales)]
+        self.assertEqual(kinds, ["board", "subsidiaries", "sales_stats"])

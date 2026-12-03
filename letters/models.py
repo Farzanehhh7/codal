@@ -59,6 +59,9 @@ class StatementTable(models.Model):
         CASHFLOW = "cashflow", "cashflow"
         EQUITY = "equity", "equity"
         EXPLANATION = "explanation", "explanation"
+        BOARD = "board", "board"                  # board members / signatories
+        SUBSIDIARIES = "subsidiaries", "subsidiaries"
+        SALES_STATS = "sales_stats", "sales_stats"  # production & sales quantities/values
         OTHER = "other", "other"
 
     letter = models.ForeignKey(Letter, on_delete=models.CASCADE, related_name="tables")
