@@ -1,0 +1,71 @@
+"""Pure functions: normalise Persian text/dates and parse one Codal search item."""
+import re
+from urllib.parse import parse_qs, urlparse
+from zoneinfo import ZoneInfo
+
+import jdatetime
+
+TEHRAN = ZoneInfo("Asia/Tehran")
+_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def norm(s) -> str:
+    """Persian/Arabic digits -> ASCII, Arabic ي/ك -> Persian ی/ک, collapse whitespace."""
+    s = (s or "").translate(_DIGITS).replace("ي", "ی").replace("ك", "ک")
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def parse_jalali_dt(s: str):
+    """'۱۴۰۵/۰۹/۱۲ ۱۴:۱۲:۱۰' -> aware datetime (Asia/Tehran)."""
+    d, t = norm(s).split(" ")
+    y, m, dd = (int(x) for x in d.split("/"))
+    h, mi, se = (int(x) for x in t.split(":"))
+    g = jdatetime.datetime(y, m, dd, h, mi, se).togregorian()
+    return g.replace(tzinfo=TEHRAN)
+
+
+def extract_serial(url: str) -> str:
+    return parse_qs(urlparse(url or "").query).get("LetterSerial", [""])[0]
+
+
+_PERIOD = re.compile(r"دوره\s*(\d+)\s*ماهه\s*منتهی\s*به\s*(\d{4}/\d{2}/\d{2})")
+
+
+def parse_title(title: str) -> dict:
+    t = norm(title)
+    m = _PERIOD.search(t)
+    if "حسابرسی نشده" in t:
+        audited = False
+    elif "حسابرسی شده" in t:
+        audited = True
+    else:
+        audited = None
+    return {
+        "is_amendment": "اصلاحیه" in t,
+        "is_consolidated": "تلفیقی" in t,
+        "is_audited": audited,
+        "period_months": int(m.group(1)) if m else None,
+        "period_end_jalali": m.group(2) if m else "",
+    }
+
+
+def item_to_fields(it: dict) -> dict:
+    """Map one element of response['Letters'] to Letter model kwargs."""
+    return dict(
+        tracing_no=it["TracingNo"],
+        serial=extract_serial(it.get("Url", "")),
+        symbol=norm(it.get("Symbol")),
+        company_name=norm(it.get("CompanyName")),
+        title=norm(it.get("Title")),
+        letter_code=norm(it.get("LetterCode")),
+        published_at=parse_jalali_dt(it["PublishDateTime"]),
+        has_html=bool(it.get("HasHtml")),
+        has_pdf=bool(it.get("HasPdf")),
+        has_excel=bool(it.get("HasExcel")),
+        has_attachment=bool(it.get("HasAttachment")),
+        url=it.get("Url", ""),
+        pdf_url=it.get("PdfUrl", ""),
+        excel_url=it.get("ExcelUrl", ""),
+        raw=it,
+        **parse_title(it.get("Title", "")),
+    )

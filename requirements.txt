@@ -1,0 +1,8 @@
+Django>=5.0,<6.0
+celery>=5.3
+redis>=5.0
+requests>=2.31
+jdatetime>=5.0
+openpyxl>=3.1
+psycopg[binary]>=3.1
+python-dotenv>=1.0
