@@ -65,6 +65,7 @@ class StatementTable(models.Model):
     order = models.PositiveSmallIntegerField()
     kind = models.CharField(max_length=16, choices=Kind.choices, db_index=True)
     heading = models.CharField(max_length=300, blank=True)
+    is_consolidated = models.BooleanField(default=False)  # heading says «تلفیقی»; one letter can hold both
     headers = models.JSONField(default=list)
     rows = models.JSONField(default=list)
 
@@ -83,6 +84,7 @@ class StatementLine(models.Model):
     table = models.ForeignKey(StatementTable, on_delete=models.CASCADE, related_name="lines")
     letter = models.ForeignKey(Letter, on_delete=models.CASCADE, related_name="lines")
     kind = models.CharField(max_length=16, db_index=True)
+    is_consolidated = models.BooleanField(default=False, db_index=True)
     order = models.PositiveSmallIntegerField()
     section = models.CharField(max_length=400, blank=True)
     label = models.CharField(max_length=400)

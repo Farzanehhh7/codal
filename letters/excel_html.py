@@ -11,12 +11,13 @@ from .parsing import norm
 _ZERO_WIDTH = "\u200c\u200b\u200d\u00ad\ufeff"
 _SQUASH = re.compile(rf"[\s{_ZERO_WIDTH}]+")
 _NUM_STRIP = re.compile(r"[,\u066c\s%]")
+_BIDI = re.compile("[\u200e\u200f\u202a-\u202e\u2066-\u2069]")  # invisible direction marks
 AUDIT_MARKERS = {"حسابرسیشده", "حسابرسینشده"}
 
 
 def clean_text(s) -> str:
     """Normalise digits/letters, drop soft hyphens, collapse whitespace (keeps ZWNJ)."""
-    s = norm(s).replace("ى", "ی").replace("\u00ad", "").replace("\ufeff", "")
+    s = _BIDI.sub("", norm(s)).replace("ى", "ی").replace("\u00ad", "").replace("\ufeff", "")
     return re.sub(r"\s+", " ", s).strip()
 
 
@@ -142,7 +143,8 @@ def classify(heading: str, rows: list) -> str:
         l.startswith(("سود(زیان)خالص", "سودهرسهم")) for l in labels
     ):
         return "income"
-    if rows and max(len(r) for r in rows) <= 1:
+    # explanation tables hold one text per row (often stretched over all columns with colspan)
+    if rows and max(sum(1 for c in r if c) for r in rows) <= 1:
         return "explanation"
     return "other"
 
@@ -203,6 +205,7 @@ def parse_html_excel(text: str) -> list[dict]:
                 "order": len(out),
                 "heading": t["heading"],
                 "kind": kind,
+                "is_consolidated": "تلفیقی" in squash(t["heading"]),
                 "headers": header,
                 "rows": rows,
                 "lines": extract_lines(rows) if kind in TYPED_KINDS else [],

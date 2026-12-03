@@ -135,3 +135,25 @@ class ParseLetterTests(TestCase):
             self.assertEqual(parse_letter(l), {"tables": 0, "lines": 0})
             l.refresh_from_db()
             self.assertIsNotNone(l.parsed_at)
+
+
+class RealWorldQuirksTests(TestCase):
+    """Quirks seen in real files: explanation rows stretched with colspan, invisible RTL marks,
+    consolidated + standalone statements in one file."""
+
+    def test_explanation_with_colspan_is_explanation(self):
+        html = '<table><tr><td colspan="5">دلایل تغییرات اطلاعات واقعی</td></tr><tr><td colspan="5">رشد سود</td></tr></table>'
+        self.assertEqual(parse_html_excel(html)[0]["kind"], "explanation")
+
+    def test_bidi_marks_do_not_change_key(self):
+        self.assertEqual(squash("هزینه\u200f های فروش"), squash("هزینه های\u200e فروش").replace("هزینههایفروش", "هزینههایفروش"))
+        self.assertEqual(squash("هزینه\u200f های فروش"), "هزینههایفروش")
+
+    def test_consolidated_flag_from_heading(self):
+        html = f"<h3>صورت سود و زيان تلفیقی</h3><table>{HEAD}{AUD}<tr><td>درآمدهاي عملياتي</td><td>۱</td><td>۲</td><td>۳</td><td>۴</td></tr></table>" \
+               f"<h3>صورت سود و زيان</h3><table>{HEAD}{AUD}<tr><td>درآمدهاي عملياتي</td><td>۵</td><td>۶</td><td>۷</td><td>۸</td></tr></table>"
+        a, b = parse_html_excel(html)
+        self.assertTrue(a["is_consolidated"])
+        self.assertFalse(b["is_consolidated"])
+        self.assertEqual(a["lines"][0]["v1"], Decimal("1"))
+        self.assertEqual(b["lines"][0]["v1"], Decimal("5"))

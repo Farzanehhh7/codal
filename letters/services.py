@@ -62,10 +62,10 @@ def parse_letter(letter) -> dict:
         for t in tables:
             st = StatementTable.objects.create(
                 letter=letter, order=t["order"], kind=t["kind"], heading=t["heading"][:300],
-                headers=t["headers"], rows=t["rows"],
+                is_consolidated=t["is_consolidated"], headers=t["headers"], rows=t["rows"],
             )
             lines = [
-                StatementLine(table=st, letter=letter, kind=t["kind"], **{**ln, "label": ln["label"][:400], "label_key": ln["label_key"][:400], "section": ln["section"][:400]})
+                StatementLine(table=st, letter=letter, kind=t["kind"], is_consolidated=t["is_consolidated"], **{**ln, "label": ln["label"][:400], "label_key": ln["label_key"][:400], "section": ln["section"][:400]})
                 for ln in t["lines"]
             ]
             StatementLine.objects.bulk_create(lines)
