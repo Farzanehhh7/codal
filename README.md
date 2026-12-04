@@ -49,3 +49,10 @@ python manage.py parse_excels --show --limit 3
 - نرخ درخواست پایین نگه دار؛ بعد از 429 یا `IsAttacker=true` متوقف شو.
 - کدال معمولاً فقط به IPهای ایران جواب می‌دهد.
 - endpointها غیررسمی‌اند و ممکن است تغییر کنند.
+
+## اجرای کامل و خروجی
+```bash
+python manage.py run_pipeline --pages 3 --limit 20   # sync -> download -> parse (مناسب Task Scheduler)
+python manage.py show_metrics --limit 40             # مرور سریع در ترمینال
+python manage.py export_metrics --out codal_metrics.xlsx   # Excel: Latest / All / ReadMe
+```
