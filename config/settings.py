@@ -21,10 +21,13 @@ INSTALLED_APPS = [
     "django.contrib.sessions",
     "django.contrib.messages",
     "django.contrib.staticfiles",
+    "corsheaders",
+    "rest_framework",
     "letters",
 ]
 
 MIDDLEWARE = [
+    "corsheaders.middleware.CorsMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
@@ -98,3 +101,21 @@ CODAL_PROXY = os.getenv("CODAL_PROXY", "")
 CODAL_EXCEL_LETTER_CODES = [
     c.strip() for c in os.getenv("CODAL_EXCEL_LETTER_CODES", "ن-10,ن-30,ن-31").split(",") if c.strip()
 ]
+
+# --- API ---
+CODAL_API_KEY = os.getenv("CODAL_API_KEY", "")  # if set, clients must send header X-API-Key
+CORS_ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.getenv("CORS_ALLOWED_ORIGINS", "http://localhost:5173,http://localhost:3000").split(",")
+    if o.strip()
+]
+REST_FRAMEWORK = {
+    "DEFAULT_AUTHENTICATION_CLASSES": [],
+    "DEFAULT_PERMISSION_CLASSES": ["letters.api_support.ApiKeyOrOpen"],
+    "DEFAULT_PAGINATION_CLASS": "letters.api_support.Pagination",
+    "DEFAULT_RENDERER_CLASSES": ["rest_framework.renderers.JSONRenderer"]
+    + (["rest_framework.renderers.BrowsableAPIRenderer"] if DEBUG else []),
+    "DEFAULT_THROTTLE_CLASSES": ["rest_framework.throttling.AnonRateThrottle"],
+    "DEFAULT_THROTTLE_RATES": {"anon": "600/min"},
+    "COERCE_DECIMAL_TO_STRING": False,   # numbers, not strings
+}

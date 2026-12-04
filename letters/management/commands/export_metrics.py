@@ -8,6 +8,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from letters.models import FinancialSnapshot
+from letters.selectors import latest_per_key
 
 FONT = "Arial"
 MONEY = "#,##0;(#,##0);-"
@@ -92,17 +93,6 @@ def flags(s):
         s.revenue_growth is not None and abs(s.revenue_growth) > GROWTH_LIMIT
     ):
         out.append("extreme ratio")
-    return out
-
-
-def latest_per_key(snaps):
-    """snaps must be ordered newest first."""
-    seen, out = set(), []
-    for s in snaps:
-        key = (s.symbol, s.period_end_jalali, s.period_months, s.is_consolidated, s.subject_company)
-        if key not in seen:
-            seen.add(key)
-            out.append(s)
     return out
 
 

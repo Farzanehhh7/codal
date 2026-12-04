@@ -56,3 +56,23 @@ python manage.py run_pipeline --pages 3 --limit 20   # sync -> download -> parse
 python manage.py show_metrics --limit 40             # مرور سریع در ترمینال
 python manage.py export_metrics --out codal_metrics.xlsx   # Excel: Latest / All / ReadMe
 ```
+
+## API (فقط‌خواندنی)
+```bash
+python manage.py runserver        # http://127.0.0.1:8000/api/  (مرورگر: رابط قابل‌مرور DRF)
+```
+| آدرس | کاربرد |
+|---|---|
+| `/api/snapshots/` | ارقام کلیدی (میلیون ریال) و شاخص‌ها. فیلتر: `symbol` (با کاما)، `scope=consolidated\|standalone`، `entity_type`، `own=true\|false`، `audited=true\|false`، `period_end`، `period_months`، `latest=true`، `ordering` |
+| `/api/letters/` و `/api/letters/<tracing_no>/` | نامه‌ها. فیلتر: `symbol`، `letter_code`، `parsed`، `has_excel`، `amendment`، `q`، `published_from`، `published_to` |
+| `/api/letters/<tracing_no>/statements/` | خطوط عددی صورت‌های مالی یک نامه (`kind`، `consolidated`) |
+| `/api/symbols/` | نمادها با تعداد نامه و snapshot |
+| `/api/health/` | شمارش‌ها و زمان آخرین نامه |
+
+مثال: `/api/snapshots/?symbol=خکاوه&scope=consolidated&latest=true`
+
+- صفحه‌بندی: `page`، `page_size` (حداکثر ۵۰۰). اعداد به‌صورت عدد JSON برمی‌گردند، پول به میلیون ریال.
+- `own=true` یعنی صورت مالی خود شرکت (نه زیرمجموعه‌ای که زیر نماد آن منتشر شده).
+- `raw` نامه‌ها و ردیف‌های خام جدول‌ها (مثلاً کد ملی اعضای هیئت‌مدیره) از API بیرون داده نمی‌شوند.
+- برای محافظت: در `.env` مقدار `CODAL_API_KEY` را بگذار و هدر `X-API-Key` بفرست. برای فرانت روی پورت دیگر، `CORS_ALLOWED_ORIGINS` را تنظیم کن.
+- اگر API را روی اینترنت می‌گذاری: `DJANGO_DEBUG=0`، `DJANGO_SECRET_KEY` واقعی و `CODAL_API_KEY` حتماً.
