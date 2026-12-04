@@ -150,3 +150,10 @@ class ApiTests(APITestCase):
         self.assertEqual(self.get("/api/health/").status_code, 403)
         self.assertEqual(self.client.get("/api/health/", HTTP_X_API_KEY="wrong").status_code, 403)
         self.assertEqual(self.client.get("/api/health/", HTTP_X_API_KEY="s3cret").status_code, 200)
+
+
+class RootRedirectTests(APITestCase):
+    def test_root_redirects_to_api(self):
+        r = self.client.get("/")
+        self.assertEqual(r.status_code, 302)
+        self.assertEqual(r["Location"], "/api/")
