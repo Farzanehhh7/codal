@@ -55,6 +55,13 @@ COLUMNS = [
     ("Tracing no.", lambda s: s.letter.tracing_no, "0", 11),
     ("Published (Tehran time)", lambda s: timezone.localtime(s.published_at).strftime("%Y-%m-%d %H:%M"), None, 17),
     ("Codal link", lambda s: "https://www.codal.ir" + s.letter.url, None, 40),
+    ("Forecast period end (Jalali)", lambda s: s.forecast_period_end_jalali, None, 14),
+    ("Forecast months", lambda s: s.forecast_months, "0", 9),
+    ("Forecast revenue, forecast months only (M rial)", lambda s: s.forecast_revenue, MONEY, 20),
+    ("Full-year forecast revenue (M rial)", lambda s: s.forecast_full_year_revenue, MONEY, 20),
+    ("Forecast cost of sales (M rial)", lambda s: s.forecast_cogs, MONEY, 17),
+    ("Forecast gross margin", lambda s: s.forecast_gross_margin, PCT, 11),
+    ("Full-year forecast revenue growth vs last full year", lambda s: s.forecast_revenue_growth, PCT, 16),
 ]
 
 README = [

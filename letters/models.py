@@ -154,6 +154,16 @@ class FinancialSnapshot(models.Model):
     revenue_growth = models.DecimalField(**_r)    # (v1 - v2) / |v2|, same convention as Codal's % column
     net_income_growth = models.DecimalField(**_r)
 
+    # forecast from the interpretive report («گزارش تفسیری»); standalone snapshots only, million rials.
+    # forecast_months < 12 means the forecast covers only the rest of the fiscal year (interim letters).
+    forecast_period_end_jalali = models.CharField(max_length=10, blank=True)
+    forecast_months = models.PositiveSmallIntegerField(null=True)
+    forecast_revenue = models.DecimalField(**_m)
+    forecast_full_year_revenue = models.DecimalField(**_m)   # 12-month figure: year-to-date actual + rest-of-year forecast
+    forecast_cogs = models.DecimalField(**_m)
+    forecast_gross_margin = models.DecimalField(**_r)
+    forecast_revenue_growth = models.DecimalField(**_r)   # 12-month forecast vs the last completed fiscal year
+
     class Meta:
         ordering = ["-published_at", "symbol"]
         constraints = [models.UniqueConstraint(fields=["letter", "is_consolidated"], name="uniq_snapshot_letter_scope")]

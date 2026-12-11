@@ -2,6 +2,7 @@
 from decimal import Decimal
 
 from .excel_html import squash
+from .forecast import extract_forecast
 from .models import FinancialSnapshot, StatementLine
 
 INCOME = {
@@ -90,6 +91,8 @@ def compute_snapshots(letter) -> int:
         rev, gp, op, ni = g(inc, "revenue"), g(inc, "gross_profit"), g(inc, "operating_profit"), g(inc, "net_income")
         ta, ca, tl, cl, eq = (g(bal, k) for k in ("total_assets", "current_assets", "total_liabilities", "current_liabilities", "equity"))
 
+        fc = _forecast_fields(letter, consolidated, mm)
+
         FinancialSnapshot.objects.create(
             letter=letter, is_consolidated=consolidated, symbol=letter.symbol, published_at=letter.published_at,
             period_months=letter.period_months, period_end_jalali=letter.period_end_jalali,
@@ -104,6 +107,30 @@ def compute_snapshots(letter) -> int:
             current_ratio=ratio(ca, cl), debt_ratio=ratio(tl, ta), equity_ratio=ratio(eq, ta),
             revenue_growth=growth(rev, g(inc, "revenue", 1)),
             net_income_growth=growth(ni, g(inc, "net_income", 1)),
+            **fc,
         )
         created += 1
     return created
+
+
+def _forecast_fields(letter, consolidated, mm):
+    """Next-year forecast from the interpretive report; attached to the standalone snapshot only."""
+    if consolidated:
+        return {}
+    for t in letter.tables.filter(kind="other").order_by("order"):
+        fc = extract_forecast(t.rows)
+        if fc:
+            break
+    else:
+        return {}
+    rev, cogs = fc["sales"], fc["cogs"]
+    gross = rev + cogs if cogs is not None else None   # cost of sales is negative in the file
+    return {
+        "forecast_period_end_jalali": fc["period_end"],
+        "forecast_months": fc["months"],                      # < 12: forecast covers only the rest of the fiscal year
+        "forecast_revenue": mm(rev),                          # the forecast column as printed
+        "forecast_cogs": mm(cogs),
+        "forecast_gross_margin": ratio(gross, rev),           # margin of the forecast column
+        "forecast_full_year_revenue": mm(fc["full_year_sales"]),   # year-to-date actual + forecast, or the 12-month column
+        "forecast_revenue_growth": growth(fc["full_year_sales"], fc["last_full_year_sales"]),
+    }

@@ -25,6 +25,8 @@ class SnapshotSerializer(serializers.ModelSerializer):
             "prev_revenue", "prev_net_income",
             "gross_margin", "operating_margin", "net_margin", "current_ratio", "debt_ratio",
             "equity_ratio", "revenue_growth", "net_income_growth",
+            "forecast_period_end_jalali", "forecast_months", "forecast_revenue", "forecast_full_year_revenue", "forecast_cogs",
+            "forecast_gross_margin", "forecast_revenue_growth",
             "tracing_no", "published_at", "codal_url",
         ]
 
