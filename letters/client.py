@@ -27,6 +27,10 @@ DEFAULT_PARAMS = {
     "TracingNo": "-1", "search": "true",
 }
 
+# (connect timeout, read timeout) in seconds
+JSON_TIMEOUT = (10, 30)
+DOWNLOAD_TIMEOUT = (10, 60)
+
 
 class CodalFlagged(RuntimeError):
     """Codal marked us as an attacker/bot (IsAttacker=true) — stop and back off."""
@@ -34,6 +38,10 @@ class CodalFlagged(RuntimeError):
 
 class CodalRateLimited(RuntimeError):
     pass
+
+
+class CodalUnavailable(RuntimeError):
+    """Timeout / connection error: Codal is slow or unreachable. Safe to retry later."""
 
 
 class CodalClient:
@@ -51,13 +59,20 @@ class CodalClient:
             time.sleep(self.min_delay - gap)
         self._last = time.monotonic()
 
-    def get_json(self, url, params=None):
+    def _get(self, url, params=None, timeout=JSON_TIMEOUT):
+        """One polite GET. Maps network failures and 429 to our own exceptions."""
         self._wait()
-        r = self.session.get(url, params=params, timeout=30)
+        try:
+            r = self.session.get(url, params=params, timeout=timeout)
+        except (requests.Timeout, requests.ConnectionError) as e:
+            raise CodalUnavailable(f"{type(e).__name__}: {e}") from e
         if r.status_code == 429:
             raise CodalRateLimited("429 from Codal; wait before retrying")
         r.raise_for_status()
-        return r.json()
+        return r
+
+    def get_json(self, url, params=None):
+        return self._get(url, params, JSON_TIMEOUT).json()
 
     def fetch_page(self, page: int, **extra):
         params = {**DEFAULT_PARAMS, "PageNumber": page, **extra}
@@ -67,9 +82,4 @@ class CodalClient:
         return data
 
     def download(self, url) -> bytes:
-        self._wait()
-        r = self.session.get(url, timeout=60)
-        if r.status_code == 429:
-            raise CodalRateLimited("429 from Codal")
-        r.raise_for_status()
-        return r.content
+        return self._get(url, None, DOWNLOAD_TIMEOUT).content

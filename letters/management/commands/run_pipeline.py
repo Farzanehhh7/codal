@@ -1,6 +1,6 @@
 from django.core.management.base import BaseCommand
 
-from letters.client import CodalClient, CodalFlagged, CodalRateLimited
+from letters.client import CodalClient, CodalFlagged, CodalRateLimited, CodalUnavailable
 from letters.models import Letter
 from letters.services import parse_letter, sync_latest
 from letters.tasks import download_pending_excels
@@ -22,12 +22,15 @@ class Command(BaseCommand):
         except CodalRateLimited:
             self.stderr.write("Codal returned 429. Wait ~10 minutes before the next run.")
             return
+        except CodalUnavailable as e:
+            self.stderr.write(f"Codal did not respond ({e}). Try again in a few minutes.")
+            return
         self.stdout.write(f"sync: {synced}")
 
         try:
             downloaded = download_pending_excels(limit=o["limit"])
-        except CodalRateLimited:
-            self.stderr.write("Codal returned 429 during downloads. Wait before the next run.")
+        except (CodalRateLimited, CodalUnavailable) as e:
+            self.stderr.write(f"Codal problem during downloads ({e!r}). Wait before the next run.")
             downloaded = {"downloaded": "interrupted"}
         self.stdout.write(f"download: {downloaded}")
 
