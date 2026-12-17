@@ -1,4 +1,6 @@
 """Read-only JSON API. Never exposes raw JSON, raw table rows (board members' national codes) or files."""
+from decimal import Decimal
+
 from django.db.models import Count, Max, Q
 from django.utils import timezone
 from django.utils.dateparse import parse_date
@@ -10,11 +12,35 @@ from rest_framework.viewsets import ReadOnlyModelViewSet
 
 from .api_support import ApiKeyOrOpen, Pagination  # noqa: F401  (re-exported)
 from .api_serializers import LetterSerializer, LineSerializer, SnapshotSerializer, SymbolSerializer
-from .excel_html import clean_text
+from .excel_html import clean_text, squash
+from .product_sales import extract_product_sales
 from .models import FinancialSnapshot, Letter, StatementTable
 from .selectors import latest_per_key
 
 TYPED_KINDS = ("income", "comprehensive", "balance", "cashflow")
+
+
+_ID_HINTS = tuple(squash(h) for h in ("کد ملی", "شماره ثبت", "شمارۀ ثبت", "شناسه ملی"))
+
+
+def _has_personal_data(table):
+    """True for tables that may hold national / registration codes (board members, signatories ...).
+
+    Privacy first, so deliberately broad: the board kind, a header row mentioning such a code, or any bare
+    10-11 digit cell (money in Codal files always carries thousands separators, so a bare long number is an ID).
+    """
+    if table.kind == "board":
+        return True
+    for row in table.rows:
+        for cell in row:
+            if cell and cell.isdigit() and len(cell) in (10, 11):
+                return True
+    for row in table.rows[:3]:
+        for cell in row:
+            key = squash(cell or "")
+            if any(h in key for h in _ID_HINTS):
+                return True
+    return False
 
 
 def _bool(value):
@@ -126,6 +152,8 @@ class LetterViewSet(ReadOnlyModelViewSet):
         """Numeric statement lines (income / comprehensive / balance / cashflow) of one letter.
 
         Optional: kind=income, consolidated=true|false. Money is in the letter's own unit (see `unit`).
+        `section` is the last heading printed above a line, so a total line can still carry the heading of the
+        block before it.
         """
         letter = self.get_object()
         p = request.query_params
@@ -152,6 +180,119 @@ class LetterViewSet(ReadOnlyModelViewSet):
                 for t in tables
             ],
         })
+
+    @action(detail=True, methods=["get"], url_path="tables")
+    def tables(self, request, tracing_no=None):
+        """All stored tables of one letter as raw rows (interpretive report, equity changes, ...).
+
+        Optional: kind=other,explanation (comma list), order=<n>, rows=false (headings only).
+        Tables that may hold national / registration codes are never returned; `withheld_tables` counts them.
+        Money is in the letter's own unit (see `unit`).
+        """
+        letter = self.get_object()
+        p = request.query_params
+        qs = StatementTable.objects.filter(letter=letter).order_by("order")
+        if p.get("kind"):
+            kinds = [k.strip() for k in p["kind"].split(",") if k.strip()]
+            bad = [k for k in kinds if k not in StatementTable.Kind.values]
+            if bad:
+                raise serializers.ValidationError({"detail": f"unknown kind {bad}; allowed: {sorted(StatementTable.Kind.values)}"})
+            qs = qs.filter(kind__in=kinds)
+        if p.get("order"):
+            try:
+                qs = qs.filter(order=int(p["order"]))
+            except ValueError:
+                raise serializers.ValidationError({"detail": "order must be an integer"})
+        with_rows = _bool(p.get("rows"))
+        with_rows = True if with_rows is None else with_rows
+
+        out, withheld = [], 0
+        for t in qs:
+            if _has_personal_data(t):
+                withheld += 1
+                continue
+            item = {
+                "order": t.order,
+                "kind": t.kind,
+                "is_consolidated": t.is_consolidated,
+                "heading": t.heading,
+                "columns": t.headers,
+                "row_count": len(t.rows),
+            }
+            if with_rows:
+                item["rows"] = t.rows
+            out.append(item)
+        return Response({
+            "tracing_no": letter.tracing_no,
+            "symbol": letter.symbol,
+            "subject_company": letter.subject_company,
+            "unit": {"text": letter.unit_text, "rials_per_unit": letter.unit_rials, "source": letter.unit_source},
+            "withheld_tables": withheld,
+            "tables": out,
+        })
+
+
+    @action(detail=True, methods=["get"], url_path="products")
+    def products(self, request, tracing_no=None):
+        """Sales and cost of sales by product group (domestic / export / services) from the interpretive report.
+
+        One row per product (or total) and period; the forecast period is flagged. Optional filters:
+        kind=product|channel_total|grand_total|other, channel=domestic|export|services|other,
+        forecast=true|false, period_end=YYYY/MM/DD.
+        `checks` compares every printed total (sales, cost of sales, gross profit) with the sum of its rows and
+        checks gross profit = sales + cost of sales on the total itself (`metric` says which); they are not narrowed
+        by `kind`. `suspect_rate` marks a forecast price far
+        from the last actual one (a likely unit slip in the filing itself). Money is in the letter's own unit.
+        """
+        letter = self.get_object()
+        p = request.query_params
+        kind, channel = p.get("kind"), p.get("channel")
+        if kind and kind not in PRODUCT_KINDS:
+            raise serializers.ValidationError({"detail": f"unknown kind {kind!r}; allowed: {sorted(PRODUCT_KINDS)}"})
+        if channel and channel not in PRODUCT_CHANNELS:
+            raise serializers.ValidationError({"detail": f"unknown channel {channel!r}; allowed: {sorted(PRODUCT_CHANNELS)}"})
+        forecast = _bool(p.get("forecast"))
+        period_end = clean_text(p["period_end"]) if p.get("period_end") else None
+
+        found = None
+        for t in StatementTable.objects.filter(letter=letter, kind__in=["other", "sales_stats"]).order_by("order"):
+            if _has_personal_data(t):
+                continue
+            found = extract_product_sales(t.rows)
+            if found:
+                break
+        base = {
+            "tracing_no": letter.tracing_no,
+            "symbol": letter.symbol,
+            "subject_company": letter.subject_company,
+            "unit": {"text": letter.unit_text, "rials_per_unit": letter.unit_rials, "source": letter.unit_source},
+        }
+        if not found:
+            return Response({**base, "found": False, "periods": [], "rows": [], "checks": []})
+
+        def keep(x):
+            return (forecast is None or x["is_forecast"] == forecast) and (not period_end or x["period_end"] == period_end)
+
+        rows = [x for x in found["rows"] if keep(x) and (not kind or x["kind"] == kind) and (not channel or x["channel"] == channel)]
+        checks = [c for c in found["checks"] if keep(c) and (not channel or c["scope"] == channel)]
+        return Response(_plain({**base, "found": True, "periods": found["periods"], "rows": rows, "checks": checks}))
+
+
+
+PRODUCT_KINDS = {"product", "channel_total", "grand_total", "other"}
+PRODUCT_CHANNELS = {"domestic", "export", "services", "other"}
+
+
+def _plain(value):
+    """Decimal -> float, recursively (DRF would otherwise render Decimal as a string)."""
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, dict):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    return value
+
 
 
 class SymbolList(ListAPIView):

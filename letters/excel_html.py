@@ -48,6 +48,14 @@ def parse_number(s):
     return -d if neg else d
 
 
+def _attr_int(value, default=1, cap=50):
+    """colspan / rowspan attribute -> int in 1..cap (bad, missing or 0 -> default)."""
+    try:
+        return min(cap, max(1, int(value or default)))
+    except (TypeError, ValueError):
+        return default
+
+
 class _TableCollector(HTMLParser):
     HEADINGS = {"h1", "h2", "h3", "h4", "h5"}
 
@@ -57,6 +65,16 @@ class _TableCollector(HTMLParser):
         self.heading, self._in_heading, self._hbuf = "", False, []
         self._skip = 0  # >0 while inside <style>/<script>
 
+    def _fill(self, t):
+        """Append empty cells for columns still covered by a rowspan cell of an earlier row."""
+        row, occ = t["row"], t["occ"]
+        while len(row) in occ:
+            col = len(row)
+            row.append("")
+            occ[col] -= 1
+            if occ[col] <= 0:
+                del occ[col]
+
     def _close_cell(self):
         if not self.stack:
             return
@@ -64,7 +82,12 @@ class _TableCollector(HTMLParser):
         if t["cell"] is not None:
             text = clean_text("".join(t["cell"]))
             if t["row"] is not None:
+                self._fill(t)
+                pos = len(t["row"])
                 t["row"].extend([text] + [""] * (t["span"] - 1))
+                if t["rspan"] > 1:
+                    for col in range(pos, pos + t["span"]):
+                        t["occ"][col] = t["rspan"] - 1
             t["cell"] = None
 
     def _close_row(self):
@@ -73,6 +96,7 @@ class _TableCollector(HTMLParser):
         self._close_cell()
         t = self.stack[-1]
         if t["row"] is not None:
+            self._fill(t)
             t["rows"].append(t["row"])
             t["row"] = None
 
@@ -83,7 +107,7 @@ class _TableCollector(HTMLParser):
         if tag in self.HEADINGS:
             self._in_heading, self._hbuf = True, []
         elif tag == "table":
-            t = {"heading": self.heading, "rows": [], "row": None, "cell": None, "span": 1}
+            t = {"heading": self.heading, "rows": [], "row": None, "cell": None, "span": 1, "rspan": 1, "occ": {}}
             self.heading = ""  # a heading belongs to the next table only
             self.tables.append(t)
             self.stack.append(t)
@@ -95,11 +119,8 @@ class _TableCollector(HTMLParser):
             t = self.stack[-1]
             if t["row"] is None:
                 t["row"] = []
-            try:
-                span = max(1, int(dict(attrs).get("colspan") or 1))
-            except ValueError:
-                span = 1
-            t["span"], t["cell"] = min(span, 50), []
+            a = dict(attrs)
+            t["span"], t["rspan"], t["cell"] = _attr_int(a.get("colspan")), _attr_int(a.get("rowspan")), []
         elif tag == "br" and self.stack and self.stack[-1]["cell"] is not None:
             self.stack[-1]["cell"].append(" ")
 

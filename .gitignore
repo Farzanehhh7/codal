@@ -7,3 +7,5 @@ media/
 *.xlsx
 *.zip
 *.log
+decision_*.html
+table_*.json
