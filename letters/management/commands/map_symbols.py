@@ -1,7 +1,8 @@
+import requests
 from django.core.management.base import BaseCommand, CommandError
 
 from letters.excel_html import clean_text
-from letters.market import map_symbol, set_manual
+from letters.market import map_symbol, resolve_ambiguous, set_manual
 from letters.market_models import SymbolMapping
 from letters.models import Letter
 from letters.tsetmc import TsetmcBlocked, TsetmcClient, TsetmcRateLimited
@@ -16,6 +17,8 @@ class Command(BaseCommand):
         parser.add_argument("--limit", type=int, default=50, help="max symbols searched in this run")
         parser.add_argument("--retry", action="store_true", help="also search again symbols that were unmatched/ambiguous")
         parser.add_argument("--set", nargs="*", metavar="SYMBOL=INSCODE", help="pin symbols by hand (never overwritten later)")
+        parser.add_argument("--resolve", action="store_true",
+                            help="for ambiguous symbols pick the instrument that traded most recently (ties stay ambiguous)")
         parser.add_argument("--show", action="store_true", help="print counts and the symbols that need review")
 
     def handle(self, *args, **o):
@@ -29,8 +32,12 @@ class Command(BaseCommand):
                 self.stdout.write(self.style.SUCCESS(f"set {m.symbol} -> {m.instrument}"))
             if not o["set"]:
                 self._search(client, o)
+            if o["resolve"]:
+                self._resolve(client)
         except TsetmcRateLimited:
             self.stderr.write("TSETMC returned 429. Wait a few minutes before the next run.")
+        except requests.HTTPError as e:
+            self.stderr.write(f"TSETMC answered {e.response.status_code}: is the insCode a real number from tsetmc.com/instInfo/<insCode>? Nothing was saved.")
         except TsetmcBlocked as e:
             self.stderr.write(f"{e}. Open tsetmc.com in your browser from the same machine to check.")
         if o["show"]:
@@ -52,6 +59,11 @@ class Command(BaseCommand):
         left = max(0, len(symbols) - o["limit"])
         if left:
             self.stdout.write(f"{left} more symbols not searched yet (raise --limit or run again)")
+
+    def _resolve(self, client):
+        for m in SymbolMapping.objects.filter(status=SymbolMapping.Status.AMBIGUOUS).order_by("symbol"):
+            m = resolve_ambiguous(client, m)
+            self.stdout.write(f"{m.symbol}: {m.status}" + (f" -> {m.instrument.ins_code}" if m.instrument else " (tie or no trades; use --set)"))
 
     def _show(self):
         counts = {s: SymbolMapping.objects.filter(status=s).count() for s in SymbolMapping.Status.values}

@@ -44,6 +44,29 @@ def map_symbol(client, symbol: str) -> SymbolMapping:
     return m
 
 
+def resolve_ambiguous(client, mapping: SymbolMapping, window=10) -> SymbolMapping:
+    """Several instruments share one symbol (typically the old listing on a previous board + the current one).
+    Pick the candidate that traded most recently; a tie or no trades at all leaves the mapping ambiguous."""
+    if mapping.status != SymbolMapping.Status.AMBIGUOUS:
+        return mapping
+    dated = []
+    for c in mapping.candidates:
+        rows = [r for r in parse_daily(client.daily_prices(c["ins_code"], window)) if r.trades > 0]
+        if rows:
+            dated.append((max(r.date for r in rows), c))
+    if not dated:
+        return mapping
+    top = max(d for d, _ in dated)
+    winners = [c for d, c in dated if d == top]
+    if len(winners) != 1:
+        return mapping
+    c = winners[0]
+    mapping.instrument = upsert_instrument(c["ins_code"], symbol=c["symbol"], name=c["name"])
+    mapping.status = SymbolMapping.Status.MATCHED
+    mapping.save()
+    return mapping
+
+
 def set_manual(client, symbol: str, ins_code: str) -> SymbolMapping:
     """Pin a Codal symbol to a TSETMC insCode (fetches the instrument's info first)."""
     info = parse_info(client.instrument_info(ins_code))

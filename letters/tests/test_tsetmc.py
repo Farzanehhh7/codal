@@ -10,7 +10,7 @@ from unittest import mock
 from django.core.management import call_command
 from django.test import TestCase
 
-from letters.market import map_symbol, refresh_info, set_manual, sync_prices
+from letters.market import map_symbol, refresh_info, resolve_ambiguous, set_manual, sync_prices
 from letters.market_models import DailyPrice, Instrument, SymbolMapping
 from letters.models import Letter
 from letters.tsetmc import (adjusted_closes, adjustment_events, parse_daily, parse_info, parse_search,
@@ -195,3 +195,41 @@ class SyncTests(TestCase):
         inst = Instrument.objects.get(ins_code=INS)
         self.assertEqual(inst.prices.count(), 11)
         self.assertEqual(inst.isin, "IRO1MSMI0000")
+
+
+class ResolveAmbiguousTests(TestCase):
+    OLD, NEW = "111", "222"
+
+    class TwoListings(FakeClient):
+        """OLD stopped trading on 2026-08-02; NEW trades up to 2026-12-16."""
+        def daily_prices(self, ins_code, days=0):
+            self.calls.append(("daily", ins_code))
+            rows = load("tsetmc_daily_sample.json")["closingPriceDaily"]
+            if ins_code == "111":
+                rows = [r for r in rows if r["dEven"] <= 20260802]
+            return {"closingPriceDaily": rows}
+
+    def ambiguous(self, symbol="خکاوه"):
+        cands = [{"ins_code": self.OLD, "symbol": symbol, "name": "سایپا دیزل", "flow": 4},
+                 {"ins_code": self.NEW, "symbol": symbol, "name": "سایپا دیزل", "flow": 1}]
+        return SymbolMapping.objects.create(symbol=symbol, status="ambiguous", candidates=cands)
+
+    def test_picks_the_instrument_that_traded_most_recently(self):
+        m = resolve_ambiguous(self.TwoListings(), self.ambiguous())
+        self.assertEqual((m.status, m.instrument.ins_code), ("matched", self.NEW))
+
+    def test_tie_stays_ambiguous(self):
+        m = resolve_ambiguous(FakeClient(), self.ambiguous())    # both candidates return the same rows
+        self.assertEqual((m.status, m.instrument), ("ambiguous", None))
+
+    def test_no_trades_stays_ambiguous(self):
+        dead = FakeClient(daily={"closingPriceDaily": [r for r in load("tsetmc_daily_sample.json")["closingPriceDaily"] if r["zTotTran"] == 0]})
+        self.assertEqual(resolve_ambiguous(dead, self.ambiguous()).status, "ambiguous")
+
+    def test_command_resolve_flag(self):
+        self.ambiguous()
+        out = StringIO()
+        with mock.patch("letters.management.commands.map_symbols.TsetmcClient", return_value=self.TwoListings()):
+            call_command("map_symbols", "--limit", "0", "--resolve", stdout=out)
+        self.assertEqual(SymbolMapping.objects.get(symbol="خکاوه").instrument.ins_code, self.NEW)
+        self.assertIn("خکاوه: matched -> 222", out.getvalue())
