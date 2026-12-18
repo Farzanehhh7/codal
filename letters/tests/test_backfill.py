@@ -1,0 +1,208 @@
+import json
+import tempfile
+from datetime import timedelta
+from io import StringIO
+from pathlib import Path
+from unittest import mock
+
+from django.core.management import call_command
+from django.test import TestCase, override_settings
+from django.utils import timezone
+
+from letters import backfill
+from letters.client import CodalRateLimited
+from letters.market_models import Instrument, SymbolMapping
+from letters.models import Letter
+
+FIX = Path(__file__).resolve().parent.parent / "fixtures" / "backfill_page.json"
+
+
+class FakeCodal:
+    """Returns the fixture page for page 1 and nothing after; IGNORES the Symbol filter on purpose (a filter Codal
+    does not honour must not pollute our database)."""
+
+    def __init__(self):
+        self.calls, self.downloads = [], []
+
+    def fetch_page(self, page, **extra):
+        self.calls.append((page, extra))
+        data = json.loads(FIX.read_text(encoding="utf-8"))
+        if page > 1:
+            data["Letters"] = []
+        return data
+
+    def download(self, url):
+        self.downloads.append(url)
+        return b"<html><body></body></html>"
+
+
+def since_all():
+    return timezone.now() - timedelta(days=2000)
+
+
+class BackfillSymbolTests(TestCase):
+    def test_keeps_only_statement_letters_of_that_symbol(self):
+        c = FakeCodal()
+        res = backfill.backfill_symbol(c, "خکاوه", since_all())
+        self.assertEqual(res, {"pages": 1, "found": 2, "new": 2})
+        self.assertEqual(set(Letter.objects.values_list("tracing_no", flat=True)), {1649919, 1640001})
+        self.assertEqual(c.calls[0], (1, {"Symbol": "خکاوه", "LetterType": "6"}))
+        self.assertEqual(backfill.backfill_symbol(c, "خکاوه", since_all())["new"], 0)        # idempotent
+
+    def test_filters_can_be_dropped_or_added(self):
+        c = FakeCodal()
+        backfill.backfill_symbol(c, "خکاوه", since_all(), letter_type="")
+        self.assertEqual(c.calls[0][1], {"Symbol": "خکاوه"})
+        backfill.backfill_symbol(c, "خکاوه", since_all(), reporting_type="1000003")
+        self.assertEqual(c.calls[2][1], {"Symbol": "خکاوه", "LetterType": "6", "ReportingType": "1000003"})   # calls 0-1 were page 1 and the empty page 2
+
+    def test_stops_once_a_page_reaches_back_past_the_cutoff(self):
+        c = FakeCodal()
+        res = backfill.backfill_symbol(c, "خکاوه", timezone.now() + timedelta(days=1))
+        self.assertEqual((res["found"], res["new"], len(c.calls)), (0, 0, 1))
+
+    def test_old_letters_outside_the_window_are_not_stored(self):
+        c = FakeCodal()
+        since = timezone.now() - timedelta(days=100)       # the 1405/02/10 letter (2026-04-30) is older than that, the 1405/09/12 one is not
+        backfill.backfill_symbol(c, "خکاوه", since)
+        self.assertEqual(set(Letter.objects.values_list("tracing_no", flat=True)), {1649919})
+
+
+class DownloadTests(TestCase):
+    def setUp(self):
+        backfill.backfill_symbol(FakeCodal(), "خکاوه", since_all())
+
+    def test_pending_letters_are_the_newest_periods_plus_the_newest_annual(self):
+        self.assertEqual([l.tracing_no for l in backfill.pending_letters("خکاوه", since_all(), 1)], [1649919, 1640001])
+        self.assertEqual([l.tracing_no for l in backfill.pending_letters("خکاوه", since_all(), 5)], [1649919, 1640001])
+
+    def test_downloaded_periods_are_not_returned_again(self):
+        Letter.objects.filter(tracing_no=1649919).update(detail_status="done")
+        self.assertEqual([l.tracing_no for l in backfill.pending_letters("خکاوه", since_all(), 1)], [1640001])
+
+    def test_download_and_parse(self):
+        c = FakeCodal()
+        with tempfile.TemporaryDirectory() as d, override_settings(MEDIA_ROOT=d), mock.patch("letters.backfill.parse_letter") as pl:
+            ok = backfill.download_and_parse(c, Letter.objects.get(tracing_no=1649919))
+        self.assertTrue(ok)
+        pl.assert_called_once()
+        self.assertEqual(Letter.objects.get(tracing_no=1649919).detail_status, "done")
+
+    def test_rate_limit_propagates_and_letter_stays_pending(self):
+        class Limited(FakeCodal):
+            def download(self, url):
+                raise CodalRateLimited("429")
+        with self.assertRaises(CodalRateLimited):
+            backfill.download_and_parse(Limited(), Letter.objects.get(tracing_no=1649919))
+        self.assertEqual(Letter.objects.get(tracing_no=1649919).detail_status, "pending")
+
+    def test_failed_parse_returns_false_but_keeps_file_status(self):
+        with tempfile.TemporaryDirectory() as d, override_settings(MEDIA_ROOT=d), self.assertLogs("letters.backfill", "ERROR"), \
+                mock.patch("letters.backfill.parse_letter", side_effect=ValueError("bad")):
+            self.assertFalse(backfill.download_and_parse(FakeCodal(), Letter.objects.get(tracing_no=1649919)))
+        self.assertEqual(Letter.objects.get(tracing_no=1649919).detail_status, "done")
+
+
+class CommandTests(TestCase):
+    def mapped(self, symbol="خکاوه"):
+        inst = Instrument.objects.create(ins_code=symbol, symbol=symbol)
+        SymbolMapping.objects.create(symbol=symbol, instrument=inst, status="matched")
+
+    def run_cmd(self, *args):
+        out, err = StringIO(), StringIO()
+        fake = FakeCodal()
+        with tempfile.TemporaryDirectory() as d, override_settings(MEDIA_ROOT=d), \
+                mock.patch("letters.management.commands.backfill_statements.CodalClient", return_value=fake), \
+                mock.patch("letters.backfill.parse_letter"):
+            call_command("backfill_statements", *args, stdout=out, stderr=err)
+        return out.getvalue(), err.getvalue(), fake
+
+    def test_dry_run_writes_nothing_and_shows_what_came_back(self):
+        self.mapped()
+        out, _, fake = self.run_cmd("--dry-run", "--symbol", "خکاوه")
+        self.assertEqual(Letter.objects.count(), 0)
+        self.assertEqual(fake.downloads, [])
+        self.assertIn("page 1 holds 4", out)
+        self.assertIn("'ن-10': 3", out)
+        self.assertIn("'ن-30': 1", out)
+        self.assertIn("FILTER NOT RESTRICTING", out)      # the fake ignores LetterType, like Codal might
+
+    def test_full_run(self):
+        self.mapped()
+        out, _, fake = self.run_cmd("--since-days", "2000")
+        self.assertIn("خکاوه: pages=1 found=2 new=2 downloaded=2 parsed=2", out)
+        self.assertEqual(len(fake.downloads), 2)
+
+    def test_per_symbol_limits_downloads(self):
+        self.mapped()
+        out, _, fake = self.run_cmd("--since-days", "2000", "--per-symbol", "1")
+        self.assertIn("downloaded=2", out)      # the newest period + the newest annual statement
+
+    def test_symbols_with_enough_parsed_statements_are_skipped(self):
+        self.mapped()
+        self.run_cmd("--since-days", "2000")
+        Letter.objects.update(parsed_at=timezone.now())
+        out, _, _ = self.run_cmd("--since-days", "2000", "--per-symbol", "2")
+        self.assertIn("nothing to do", out)
+        out, _, _ = self.run_cmd("--since-days", "2000", "--per-symbol", "2", "--all")
+        self.assertIn("خکاوه: pages=", out)
+
+    def test_no_download_flag(self):
+        self.mapped()
+        out, _, fake = self.run_cmd("--since-days", "2000", "--no-download")
+        self.assertIn("downloaded=0", out)
+        self.assertEqual(fake.downloads, [])
+
+
+class RealSamanPageTests(TestCase):
+    """Shape of a real page: 6 of 20 letters of سامان (bank), including two statements of subsidiaries."""
+
+    def test_only_statement_letters_are_stored_and_subsidiaries_are_marked(self):
+        class SamanCodal(FakeCodal):
+            def fetch_page(self, page, **extra):
+                self.calls.append((page, extra))
+                data = json.loads((FIX.parent / "saman_page.json").read_text(encoding="utf-8"))
+                if page > 1:
+                    data["Letters"] = []
+                return data
+        res = backfill.backfill_symbol(SamanCodal(), "سامان", since_all())
+        self.assertEqual((res["found"], res["new"]), (3, 3))
+        own = Letter.objects.get(tracing_no=1650329)
+        self.assertEqual((own.subject_company, own.period_months, own.period_end_jalali, own.has_excel), ("", 6, "1405/06/31", True))
+        self.assertEqual(Letter.objects.get(tracing_no=1642446).subject_company, "شرکت میزبان گستر حافظ سامان")
+        self.assertFalse(Letter.objects.filter(letter_code="ن-30").exists())
+
+    def test_dry_run_recognises_a_working_filter(self):
+        class OnlyStatements(FakeCodal):
+            def fetch_page(self, page, **extra):
+                self.calls.append((page, extra))
+                data = json.loads((FIX.parent / "saman_page.json").read_text(encoding="utf-8"))
+                data["Letters"] = [i for i in data["Letters"] if i["LetterCode"] == "ن-۱۰"]
+                return data
+        out = StringIO()
+        with mock.patch("letters.management.commands.backfill_statements.CodalClient", return_value=OnlyStatements()):
+            call_command("backfill_statements", "--dry-run", "--symbol", "سامان", stdout=out)
+        self.assertIn("FILTER OK", out.getvalue())
+        self.assertIn("771 letters, 39 pages", out.getvalue())
+
+
+class SubsidiaryCrowdingTests(TestCase):
+    """Real situation (سامان): subsidiaries' statements must neither be downloaded nor count as 'enough statements'."""
+
+    def setUp(self):
+        class SamanCodal(FakeCodal):
+            def fetch_page(self, page, **extra):
+                self.calls.append((page, extra))
+                data = json.loads((FIX.parent / "saman_page.json").read_text(encoding="utf-8"))
+                if page > 1:
+                    data["Letters"] = []
+                return data
+        backfill.backfill_symbol(SamanCodal(), "سامان", since_all())
+
+    def test_only_the_banks_own_statement_is_pending(self):
+        self.assertEqual([l.tracing_no for l in backfill.pending_letters("سامان", since_all(), 6)], [1650329])
+
+    def test_subsidiary_statements_do_not_count_as_enough(self):
+        Letter.objects.update(parsed_at=timezone.now())            # all three parsed: one own, two subsidiaries
+        self.assertEqual(backfill.symbols_needing_statements(["سامان"], since_all(), 2), ["سامان"])
+        self.assertEqual(backfill.symbols_needing_statements(["سامان"], since_all(), 1), [])
