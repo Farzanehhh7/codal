@@ -1,0 +1,197 @@
+"""Fixtures are REAL TSETMC responses for فملی (info, search, a trimmed daily list around a dividend adjustment
+on 2026-07-26 and a capital increase on 2026-08-01), copied from a browser on 2026-12-17."""
+import json
+from datetime import date
+from decimal import Decimal
+from io import StringIO
+from pathlib import Path
+from unittest import mock
+
+from django.core.management import call_command
+from django.test import TestCase
+
+from letters.market import map_symbol, refresh_info, set_manual, sync_prices
+from letters.market_models import DailyPrice, Instrument, SymbolMapping
+from letters.models import Letter
+from letters.tsetmc import (adjusted_closes, adjustment_events, parse_daily, parse_info, parse_search,
+                            pick_candidates)
+
+FIX = Path(__file__).resolve().parent.parent / "fixtures"
+INS = "35425587644337450"
+
+
+def load(name):
+    return json.loads((FIX / name).read_text(encoding="utf-8"), parse_float=Decimal)
+
+
+class FakeClient:
+    def __init__(self, daily=None):
+        self.calls = []
+        self.daily = daily if daily is not None else load("tsetmc_daily_sample.json")
+
+    def search(self, text):
+        self.calls.append(("search", text))
+        return load("tsetmc_search.json")
+
+    def instrument_info(self, ins_code):
+        self.calls.append(("info", ins_code))
+        return load("tsetmc_info.json")
+
+    def daily_prices(self, ins_code, days=0):
+        self.calls.append(("daily", days))
+        return self.daily
+
+
+def letter(no, symbol):
+    return Letter.objects.create(tracing_no=no, symbol=symbol, company_name="x", title="t",
+                                 published_at="2026-12-03T10:00:00Z", raw={})
+
+
+class ParserTests(TestCase):
+    def test_parse_info(self):
+        i = parse_info(load("tsetmc_info.json"))
+        self.assertEqual((i["ins_code"], i["symbol"], i["isin"]), (INS, "فملی", "IRO1MSMI0000"))
+        self.assertEqual(i["name"], "ملی صنایع مس ایران")   # ZWNJ before spaces / at the end removed
+        self.assertEqual(i["shares"], 1_440_000_000_000)
+        self.assertEqual((i["estimated_eps"], i["sector_pe"]), (Decimal(2083), Decimal("12.65")))
+        self.assertEqual(i["sector"], "فلزات اساسی")
+        self.assertEqual(i["board"], "بازار اول (تابلوی اصلی) بورس")
+
+    def test_name_has_no_dangling_zwnj(self):
+        name = parse_info(load("tsetmc_info.json"))["name"]
+        self.assertFalse(name.endswith("\u200c"))
+        self.assertNotIn("\u200c ", name)
+
+    def test_pe_matches_what_tsetmc_shows(self):
+        # the page showed P/E 13.77 = closing price 28,690 / EPS 2,083
+        rows = parse_daily(load("tsetmc_daily_sample.json"))
+        eps = parse_info(load("tsetmc_info.json"))["estimated_eps"]
+        self.assertEqual(round(rows[0].close / eps, 2), Decimal("13.77"))
+
+    def test_search_excludes_derivatives_and_similar_symbols(self):
+        found = parse_search(load("tsetmc_search.json"))
+        self.assertEqual(len(found), 4)
+        self.assertEqual([c["ins_code"] for c in pick_candidates("فملی", found)], [INS])
+        self.assertEqual([c["ins_code"] for c in pick_candidates("فمليح", found)], ["8731565448647588"])  # Arabic ي in the query
+        self.assertEqual(pick_candidates("ضملی1000", found), [])        # derivatives are never the stock
+        self.assertEqual(pick_candidates("فم لی", found)[0]["ins_code"], INS)  # spaces ignored
+
+    def test_parse_daily(self):
+        rows = parse_daily(load("tsetmc_daily_sample.json"))
+        self.assertEqual(len(rows), 11)
+        r = rows[0]
+        self.assertEqual(r.date, date(2026, 12, 16))
+        self.assertEqual((r.close, r.last, r.first, r.high, r.low, r.prev), (28690, 28520, 28200, 28870, 28200, 28030))
+        self.assertEqual((r.trades, r.volume, r.value), (41118, 586316366, 16820940972790))
+        self.assertEqual(rows[-1].date, date(2026, 7, 20))
+
+    def contiguous(self):
+        """The sample skips 2026-08-03..2026-12-14, which would look like a corporate action; keep the part up to 08-02."""
+        return sorted((r for r in parse_daily(load("tsetmc_daily_sample.json")) if r.date <= date(2026, 8, 2)), key=lambda r: r.date)
+
+    def test_gaps_in_the_data_are_reported_as_events(self):
+        asc = sorted(parse_daily(load("tsetmc_daily_sample.json")), key=lambda r: r.date)
+        self.assertIn(date(2026, 12, 15), adjustment_events(asc))   # missing rows in between => base price != last stored close
+
+    def test_corporate_action_detection(self):
+        asc = self.contiguous()
+        ev = adjustment_events(asc)
+        self.assertEqual(set(ev), {date(2026, 7, 26), date(2026, 8, 1)})
+        self.assertAlmostEqual(float(ev[date(2026, 7, 26)]), 20020 / 20470, places=6)    # dividend-style adjustment
+        self.assertAlmostEqual(float(ev[date(2026, 8, 1)]), 14600 / 20020, places=6)     # capital-increase-style adjustment
+
+    def test_adjusted_closes_are_continuous(self):
+        adj = adjusted_closes(self.contiguous())
+        self.assertEqual(adj[date(2026, 8, 2)], Decimal(15300))                 # latest stays as printed
+        self.assertEqual(adj[date(2026, 8, 1)], Decimal(14860))
+        self.assertAlmostEqual(float(adj[date(2026, 7, 29)]), 14600, places=4)  # == base price of 2026-08-01
+        self.assertAlmostEqual(float(adj[date(2026, 7, 20)]), 14600, places=4)  # 20,470 raw before both actions
+
+
+class MappingTests(TestCase):
+    def test_matched(self):
+        m = map_symbol(FakeClient(), "فملي")      # Arabic ي in the Codal symbol
+        self.assertEqual((m.symbol, m.status, m.instrument.ins_code), ("فملی", "matched", INS))
+        self.assertEqual(m.instrument.symbol, "فملی")
+
+    def test_unmatched_keeps_candidates_for_review(self):
+        m = map_symbol(FakeClient(), "فمل")
+        self.assertEqual(m.status, "unmatched")
+        self.assertIsNone(m.instrument)
+        self.assertEqual({c["symbol"] for c in m.candidates}, {"فملی", "فمليح".replace("ي", "ی")})
+
+    def test_manual_is_never_overwritten(self):
+        c = FakeClient()
+        set_manual(c, "نماد دستی", INS)
+        calls = len(c.calls)
+        m = map_symbol(c, "نماد دستی")
+        self.assertEqual(m.status, "manual")
+        self.assertEqual(len(c.calls), calls)     # no search was made
+
+    def test_command_searches_distinct_letter_symbols_once(self):
+        letter(1, "فملی"); letter(2, "فملی"); letter(3, "نامعلوم")
+        fake = FakeClient()
+        out = StringIO()
+        with mock.patch("letters.management.commands.map_symbols.TsetmcClient", return_value=fake):
+            call_command("map_symbols", "--show", stdout=out)
+        self.assertEqual(sum(1 for c in fake.calls if c[0] == "search"), 2)
+        self.assertEqual(SymbolMapping.objects.get(symbol="فملی").status, "matched")
+        self.assertIn("[unmatched] نامعلوم", out.getvalue())
+        with mock.patch("letters.management.commands.map_symbols.TsetmcClient", return_value=fake):
+            call_command("map_symbols", stdout=StringIO())
+        self.assertEqual(sum(1 for c in fake.calls if c[0] == "search"), 2)   # nothing searched again
+
+
+class SyncTests(TestCase):
+    def setUp(self):
+        self.inst = Instrument.objects.create(ins_code=INS, symbol="فملی")
+
+    def test_first_sync_is_full_and_idempotent(self):
+        c = FakeClient()
+        self.assertEqual(sync_prices(c, self.inst), 11)
+        self.assertEqual(c.calls, [("daily", 0)])
+        self.assertEqual(sync_prices(c, self.inst), 11)
+        self.assertEqual(DailyPrice.objects.count(), 11)
+        p = DailyPrice.objects.get(date=date(2026, 12, 16))
+        self.assertEqual((p.close, p.volume, p.value, p.traded), (28690, 586316366, 16820940972790, True))
+        self.assertFalse(DailyPrice.objects.get(date=date(2026, 7, 29)).traded)
+
+    def test_incremental_window_then_gap_fallback(self):
+        c = FakeClient()
+        sync_prices(c, self.inst)
+        c.calls.clear()
+        sync_prices(c, self.inst)                       # window (30) reaches back to the stored date: one call
+        self.assertEqual(c.calls, [("daily", 30)])
+        c.calls.clear()
+        newer = [r for r in c.daily["closingPriceDaily"] if r["dEven"] >= 20261215]   # window starts after our last stored date? no:
+        c.daily = {"closingPriceDaily": newer}
+        DailyPrice.objects.filter(date__gt=date(2026, 8, 2)).delete()                  # stored history ends 2026-08-02
+        sync_prices(c, self.inst)                       # returned rows start 2026-12-15 > 2026-08-02: gap -> full refetch
+        self.assertEqual(c.calls, [("daily", 30), ("daily", 0)])
+
+    def test_upsert_updates_intraday_row(self):
+        c = FakeClient()
+        sync_prices(c, self.inst)
+        c.daily["closingPriceDaily"][0]["pClosing"] = Decimal(29000)
+        sync_prices(c, self.inst)
+        self.assertEqual(DailyPrice.objects.get(date=date(2026, 12, 16)).close, 29000)
+        self.assertEqual(DailyPrice.objects.count(), 11)
+
+    def test_refresh_info(self):
+        refresh_info(FakeClient(), self.inst)
+        self.inst.refresh_from_db()
+        self.assertEqual((self.inst.isin, self.inst.shares, self.inst.estimated_eps), ("IRO1MSMI0000", 1_440_000_000_000, Decimal(2083)))
+        self.assertIsNotNone(self.inst.info_fetched_at)
+
+    def test_sync_command_end_to_end(self):
+        letter(1, "فملی")
+        fake = FakeClient()
+        out = StringIO()
+        with mock.patch("letters.management.commands.map_symbols.TsetmcClient", return_value=fake):
+            call_command("map_symbols", stdout=StringIO())
+        with mock.patch("letters.management.commands.sync_prices.TsetmcClient", return_value=fake):
+            call_command("sync_prices", stdout=out)
+        self.assertIn("11 rows", out.getvalue())
+        inst = Instrument.objects.get(ins_code=INS)
+        self.assertEqual(inst.prices.count(), 11)
+        self.assertEqual(inst.isin, "IRO1MSMI0000")

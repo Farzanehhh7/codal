@@ -167,3 +167,5 @@ class FinancialSnapshot(models.Model):
     class Meta:
         ordering = ["-published_at", "symbol"]
         constraints = [models.UniqueConstraint(fields=["letter", "is_consolidated"], name="uniq_snapshot_letter_scope")]
+
+from .market_models import DailyPrice, Instrument, SymbolMapping  # noqa: E402,F401
