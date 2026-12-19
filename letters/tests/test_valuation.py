@@ -2,6 +2,8 @@
 with a fiscal year ending 1405/04/31)."""
 from datetime import date
 from decimal import Decimal
+
+import jdatetime
 from io import StringIO
 
 from django.core.management import call_command
@@ -71,7 +73,7 @@ def build(symbol="قرن", shares=10_000_000_000, close=28690, consolidated=True
 class ValuationTests(TestCase):
     def test_pe_pb_marketcap(self):
         build(eps=D(5889))
-        v = valuation("قرن", True)
+        v = valuation("قرن", True, today=jdatetime.date(1405, 9, 27))
         self.assertEqual(v["ttm_net_income"], D(58891981))                       # million rials
         self.assertEqual(v["eps"], D(58891981) * 1_000_000 / D(10_000_000_000))  # 5,889.1981 rials
         self.assertEqual(v["close"], D(28690))                                   # the halted row is ignored

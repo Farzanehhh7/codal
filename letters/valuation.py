@@ -12,14 +12,19 @@ from that company's parsed ANNUAL statement.
 import re
 from decimal import Decimal
 
+import jdatetime
+from django.db.models import Max
+
 from .excel_html import clean_text, squash
-from .market_models import SymbolMapping
+from .market_models import DailyPrice, SymbolMapping
 from .models import FinancialSnapshot, StatementLine
 
 _DATE = re.compile(r"(\d{4})/(\d{2})/(\d{2})")
 NET_INCOME_KEY = squash("سود(زیان) خالص")
 _MILLION = Decimal(1_000_000)
 SCOPES = {"consolidated": True, "standalone": False}
+STALE_PRICE_DAYS = 7          # last traded price older than this (vs the newest price in the database)
+STALE_STATEMENT_MONTHS = 5    # latest statement period ended more than this many months ago
 
 
 def header_dates(headers) -> list:
@@ -93,9 +98,19 @@ def latest_snapshot(symbol, consolidated):
     )
 
 
-def valuation(symbol, consolidated):
+def period_age_months(period_end, today=None):
+    """Whole Jalali months between a period end like '1405/06/31' and today (default: today)."""
+    m = _DATE.search(period_end or "")
+    if not m:
+        return None
+    today = today or jdatetime.date.today()
+    return (today.year * 12 + today.month) - (int(m.group(1)) * 12 + int(m.group(2)))
+
+
+def valuation(symbol, consolidated, market_date=None, today=None):
     """Valuation dict for one Codal symbol and scope, or None when there is no snapshot or no mapped instrument.
-    Money: million rials; eps / price: rials."""
+    Money: million rials; eps / price: rials. `market_date` = newest price date in the database (for staleness);
+    `today` = a jdatetime.date (tests)."""
     snap = latest_snapshot(symbol, consolidated)
     if snap is None:
         return None
@@ -111,8 +126,19 @@ def valuation(symbol, consolidated):
         "board": inst.board, "price_date": price.date if price else None, "close": price.close if price else None,
         "shares": inst.shares, "tsetmc_eps": inst.estimated_eps, "ttm_net_income": None, "eps": None, "pe": None,
         "pb": None, "market_cap": None, "eps_vs_tsetmc": None, "note": "",
+        "sector_pe": inst.sector_pe, "pe_vs_sector": None, "avg_value_20d": None, "price_age_days": None,
+        "period_age_months": period_age_months(snap.period_end_jalali, today), "base_market": "پایه" in (inst.board or ""),
+        "stale_price": False, "stale_statements": False,
     }
     notes = []
+    if market_date is None:
+        market_date = DailyPrice.objects.aggregate(m=Max("date"))["m"]
+    if price and market_date:
+        out["price_age_days"] = (market_date - price.date).days
+        out["stale_price"] = out["price_age_days"] > STALE_PRICE_DAYS
+    values = list(inst.prices.filter(trades__gt=0).order_by("-date").values_list("value", flat=True)[:20])
+    if values:
+        out["avg_value_20d"] = Decimal(sum(values)) / len(values) / _MILLION      # million rials per traded day
     if price and inst.shares:
         out["market_cap"] = price.close * inst.shares / _MILLION
     else:
@@ -154,6 +180,16 @@ def valuation(symbol, consolidated):
                     out["eps_vs_tsetmc"] = out["eps"] / inst.estimated_eps
     if out["market_cap"] is not None and snap.equity and snap.equity > 0:
         out["pb"] = out["market_cap"] / snap.equity
+    if out["pe"] is not None and inst.sector_pe:
+        out["pe_vs_sector"] = out["pe"] / inst.sector_pe
+    age = out["period_age_months"]
+    out["stale_statements"] = age is not None and age > STALE_STATEMENT_MONTHS
+    if out["stale_statements"]:
+        notes.append(f"stale statements (period ended {age} months ago)")
+    if out["stale_price"]:
+        notes.append(f"stale price ({out['price_age_days']} days behind the market)")
+    if out["base_market"]:
+        notes.append("base market (high risk)")
     if snap.current_audited is False:
         notes.append("unaudited")
     out["note"] = "; ".join(notes)
