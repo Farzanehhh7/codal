@@ -9,6 +9,7 @@ from rest_framework.test import APIClient
 
 from letters.api_valuations import ValuationList
 from letters.market_models import DailyPrice, Instrument, SymbolMapping
+from letters.models import FinancialSnapshot
 from letters.tests.test_valuation import H6, add_letter
 from letters.valuation import period_age_months
 
@@ -41,6 +42,9 @@ class ValuationApiTests(TestCase):
         company("ت", 4, (60_000_000, 20_000_000, 100_000_000), 100_000, price_date=date(2026, 12, 1))   # price 16 days behind the market
         company("ث", 5, (60_000_000, 20_000_000, 100_000_000), 100_000, board="بازار پایه زرد فرابورس")
         company("ج", 6, (60_000_000, 20_000_000, 100_000_000), 100_000, months=12, period_end="1404/12/29")  # annual, 9 months old
+        company("ص", 7, (60_000_000, 20_000_000, 100_000_000), 100_000, sector_pe=1483)         # a fund
+        FinancialSnapshot.objects.filter(symbol="ص").update(entity_type="fund")
+        company("ن", 8, (60_000_000, 20_000_000, 100_000_000), 100_000, sector_pe=-26, board="بازار توافقی فرابورس")
 
     def get(self, **params):
         with mock.patch("letters.valuation.period_age_months", fixed_age):
@@ -52,7 +56,7 @@ class ValuationApiTests(TestCase):
     def test_default_is_standalone_sorted_by_pe_with_missing_last(self):
         r = self.get()
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json()["count"], 6)
+        self.assertEqual(r.json()["count"], 7)        # 8 symbols, the fund is left out by default
         pes = [x["pe"] for x in r.json()["results"]]
         present = [p for p in pes if p is not None]
         self.assertEqual(present, sorted(present))
@@ -68,21 +72,35 @@ class ValuationApiTests(TestCase):
         self.assertIn(self.get(ordering="market_cap").status_code, (200,))
 
     def test_pe_range(self):
-        self.assertEqual(set(self.symbols(self.get(pe_max="10"))), {"الف", "ت", "ث"})       # P/E 7.14; ج is annual: 16.7
+        self.assertEqual(set(self.symbols(self.get(pe_max="10"))), {"الف", "ت", "ث", "ن"})       # P/E 7.14; ج is annual: 16.7
         self.assertEqual(self.symbols(self.get(pe_min="18")), ["ب"])
+
+    def test_funds_are_left_out_unless_asked_for(self):
+        self.assertNotIn("ص", self.symbols(self.get()))
+        self.assertEqual(self.symbols(self.get(entity_type="fund")), ["ص"])
+        self.assertIn("ص", self.symbols(self.get(symbol="ص")))                      # naming a symbol shows it
+        row = self.get(entity_type="fund").json()["results"][0]
+        self.assertIsNone(row["pe_vs_sector"])                                       # sector P/E 1483 is meaningless for a fund
+        self.assertEqual(self.get(entity_type="stock").status_code, 400)
+
+    def test_negative_sector_pe_gives_no_ratio_and_negotiated_market_is_flagged(self):
+        r = {x["symbol"]: x for x in self.get().json()["results"]}
+        self.assertIsNone(r["ن"]["pe_vs_sector"])
+        self.assertTrue(r["ن"]["base_market"])
+        self.assertNotIn("ن", self.symbols(self.get(exclude_base="true")))
 
     def test_below_sector(self):
         self.assertEqual(self.symbols(self.get(below_sector="true")), ["الف"])      # ب: 20 > sector 15; others have no sector P/E
 
     def test_min_avg_value(self):
-        self.assertEqual(set(self.symbols(self.get(min_avg_value_b="100"))), {"الف", "پ", "ت", "ث", "ج"})   # ب trades only 20 B rial/day
+        self.assertEqual(set(self.symbols(self.get(min_avg_value_b="100"))), {"الف", "پ", "ت", "ث", "ج", "ن"})   # ب trades only 20 B rial/day
         self.assertEqual(self.get(min_avg_value_b="100").json()["results"][0]["avg_value_b"], 500.0)
 
     def test_fresh_drops_stale_price_and_stale_statements(self):
         got = set(self.symbols(self.get(fresh="true")))
         self.assertNotIn("ت", got)       # price 16 days behind
         self.assertNotIn("ج", got)       # statements 9 months old
-        self.assertEqual(got, {"الف", "ب", "پ", "ث"})
+        self.assertEqual(got, {"الف", "ب", "پ", "ث", "ن"})
         row = {x["symbol"]: x for x in self.get().json()["results"]}
         self.assertTrue(row["ت"]["stale_price"])
         self.assertEqual(row["ج"]["period_age_months"], 9)
@@ -92,7 +110,7 @@ class ValuationApiTests(TestCase):
         self.assertNotIn("ث", self.symbols(self.get(exclude_base="true")))
         row = {x["symbol"]: x for x in self.get().json()["results"]}
         self.assertTrue(row["ث"]["base_market"])
-        self.assertIn("base market", row["ث"]["note"])
+        self.assertIn("base/negotiated market", row["ث"]["note"])
 
     def test_symbol_and_audited_filters(self):
         self.assertEqual(self.symbols(self.get(symbol="ب,الف", ordering="-pe")), ["ب", "الف"])

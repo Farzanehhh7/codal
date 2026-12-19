@@ -23,6 +23,7 @@ _DATE = re.compile(r"(\d{4})/(\d{2})/(\d{2})")
 NET_INCOME_KEY = squash("سود(زیان) خالص")
 _MILLION = Decimal(1_000_000)
 SCOPES = {"consolidated": True, "standalone": False}
+BASE_MARKET_WORDS = ("پایه", "توافقی")   # base market and negotiated market: thin, high-risk boards
 STALE_PRICE_DAYS = 7          # last traded price older than this (vs the newest price in the database)
 STALE_STATEMENT_MONTHS = 5    # latest statement period ended more than this many months ago
 
@@ -127,7 +128,7 @@ def valuation(symbol, consolidated, market_date=None, today=None):
         "shares": inst.shares, "tsetmc_eps": inst.estimated_eps, "ttm_net_income": None, "eps": None, "pe": None,
         "pb": None, "market_cap": None, "eps_vs_tsetmc": None, "note": "",
         "sector_pe": inst.sector_pe, "pe_vs_sector": None, "avg_value_20d": None, "price_age_days": None,
-        "period_age_months": period_age_months(snap.period_end_jalali, today), "base_market": "پایه" in (inst.board or ""),
+        "period_age_months": period_age_months(snap.period_end_jalali, today), "base_market": any(w in (inst.board or "") for w in BASE_MARKET_WORDS),
         "stale_price": False, "stale_statements": False,
     }
     notes = []
@@ -180,8 +181,8 @@ def valuation(symbol, consolidated, market_date=None, today=None):
                     out["eps_vs_tsetmc"] = out["eps"] / inst.estimated_eps
     if out["market_cap"] is not None and snap.equity and snap.equity > 0:
         out["pb"] = out["market_cap"] / snap.equity
-    if out["pe"] is not None and inst.sector_pe:
-        out["pe_vs_sector"] = out["pe"] / inst.sector_pe
+    if out["pe"] is not None and inst.sector_pe and inst.sector_pe > 0 and snap.entity_type != "fund":
+        out["pe_vs_sector"] = out["pe"] / inst.sector_pe       # a negative sector P/E (loss-making group) or a fund's is meaningless
     age = out["period_age_months"]
     out["stale_statements"] = age is not None and age > STALE_STATEMENT_MONTHS
     if out["stale_statements"]:
@@ -189,7 +190,7 @@ def valuation(symbol, consolidated, market_date=None, today=None):
     if out["stale_price"]:
         notes.append(f"stale price ({out['price_age_days']} days behind the market)")
     if out["base_market"]:
-        notes.append("base market (high risk)")
+        notes.append("base/negotiated market (high risk)")
     if snap.current_audited is False:
         notes.append("unaudited")
     out["note"] = "; ".join(notes)

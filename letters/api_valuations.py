@@ -1,8 +1,9 @@
 """GET /api/valuations/ — P/E, P/B, market cap per symbol and scope, with reasons (note) and freshness flags.
 
-Filters: scope=standalone|consolidated (default standalone), symbol (comma list), pe_min, pe_max, pb_max,
+Filters: scope=standalone|consolidated (default standalone), symbol (comma list), entity_type (comma list of
+operating|other|fund; default operating,other, i.e. funds are left out unless asked for), pe_min, pe_max, pb_max,
 below_sector=true (P/E under the sector P/E), min_avg_value_b (average daily traded value, billion rials),
-fresh=true (drop stale price / stale statements), exclude_base=true (drop base-market symbols),
+fresh=true (drop stale price / stale statements), exclude_base=true (drop base/negotiated-market symbols),
 audited=true (current period audited), ordering=pe|pb|market_cap|avg_value|pe_vs_sector (prefix - for descending).
 Money is in million rials unless a name says otherwise (`avg_value_b` is billion rials); eps and price in rials.
 """
@@ -16,6 +17,7 @@ from .excel_html import clean_text
 from .market_models import DailyPrice, SymbolMapping
 from .valuation import SCOPES, valuation
 
+ENTITY_TYPES = ("operating", "other", "fund")
 ORDERING = {"pe": "pe", "pb": "pb", "market_cap": "market_cap", "avg_value": "avg_value_b", "pe_vs_sector": "pe_vs_sector"}
 _BILLION_IN_MILLION = Decimal(1000)
 
@@ -69,6 +71,12 @@ class ValuationList(ListAPIView):
             raise serializers.ValidationError({"detail": "scope must be consolidated or standalone"})
         pe_min, pe_max, pb_max, min_value = _num(p, "pe_min"), _num(p, "pe_max"), _num(p, "pb_max"), _num(p, "min_avg_value_b")
         below, fresh, base, audited = _bool(p.get("below_sector")), _bool(p.get("fresh")), _bool(p.get("exclude_base")), _bool(p.get("audited"))
+        if p.get("entity_type"):
+            entity_types = [x.strip() for x in p["entity_type"].split(",") if x.strip()]
+            if any(x not in ENTITY_TYPES for x in entity_types):
+                raise serializers.ValidationError({"detail": f"entity_type must be a list of {list(ENTITY_TYPES)}"})
+        else:   # no symbol list and no entity_type: stocks and holdings only (a fund's P/E is not a valuation)
+            entity_types = list(ENTITY_TYPES) if p.get("symbol") else ["operating", "other"]
         order = (p.get("ordering") or "pe").strip()
         key = ORDERING.get(order.lstrip("-"))
         if key is None:
@@ -82,6 +90,8 @@ class ValuationList(ListAPIView):
             if v is None:
                 continue
             r = row(v)
+            if r["entity_type"] not in entity_types:
+                continue
             if pe_min is not None and (r["pe"] is None or r["pe"] < float(pe_min)):
                 continue
             if pe_max is not None and (r["pe"] is None or r["pe"] > float(pe_max)):
