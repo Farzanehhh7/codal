@@ -115,13 +115,16 @@ H_UNDATED = ["شرح", "دوره منتهی به", "تجدید ارائه شده
 H_BANK = ["شرح", "دوره منتهی به 1405/06/31", "تجدید ارائه شده 1404/06/31", "درصد تغییرات"]
 
 
-def add_letter(symbol, no, months, period_end, headers, v1, v2, v3, consolidated=False, equity=100_000_000):
+def add_letter(symbol, no, months, period_end, headers, v1, v2, v3, consolidated=False, equity=100_000_000, extra=None):
     letter = Letter.objects.create(
-        tracing_no=no, symbol=symbol, company_name="x", title="t", published_at=f"2026-12-0{no}T10:00:00Z", raw={},
+        tracing_no=no, symbol=symbol, company_name="x", title="t", published_at=f"2026-12-{no % 28 + 1:02d}T10:00:00Z", raw={},
         unit_rials=1_000_000, unit_source="file", period_months=months, period_end_jalali=period_end)
     t = StatementTable.objects.create(letter=letter, order=0, kind="income", is_consolidated=consolidated, headers=headers, rows=[])
     StatementLine.objects.create(table=t, letter=letter, kind="income", is_consolidated=consolidated, order=0,
                                  label="سود(زیان) خالص", label_key=squash("سود(زیان) خالص"), v1=v1, v2=v2, v3=v3)
+    for i, (label, vals) in enumerate((extra or {}).items(), start=1):
+        StatementLine.objects.create(table=t, letter=letter, kind="income", is_consolidated=consolidated, order=i, label=label,
+                                     label_key=squash(label), v1=D(vals[0]), v2=D(vals[1]), v3=D(vals[2]) if vals[2] is not None else None)
     b = StatementTable.objects.create(letter=letter, order=1, kind="balance", is_consolidated=consolidated, headers=headers, rows=[])
     StatementLine.objects.create(table=b, letter=letter, kind="balance", is_consolidated=consolidated, order=0,
                                  label="جمع حقوق مالکانه", label_key=squash("جمع حقوق مالکانه"), v1=D(equity), v2=D(equity))
@@ -201,3 +204,55 @@ class AnnualSupersedesInterimTests(TestCase):
         v = valuation("زکوثر", False, today=jdatetime.date(1405, 9, 27))
         self.assertEqual(v["ttm_net_income"], D(35280356))          # -3,497,008 + 486,650 + 38,290,714
         self.assertNotIn("newer annual", v["note"])
+
+
+OP, REV = "سود(زیان) عملیاتی", "درآمدهای عملیاتی"
+
+
+class EarningsQualityTests(TestCase):
+    def setUp(self):
+        self.n = 0
+
+    def company(self, ni=(60_000_000, 20_000_000, 100_000_000), op=(80_000_000, 30_000_000, 120_000_000),
+                rev=(600_000_000, 400_000_000, 900_000_000), growth=None, symbol="ک"):
+        extra = {}
+        if op:
+            extra[OP] = op
+        if rev:
+            extra[REV] = rev
+        self.n += 1
+        add_letter(symbol, self.n, 6, "1405/06/31", H6, *[D(x) for x in ni], extra=extra)
+        if growth is not None:
+            from letters.models import FinancialSnapshot
+            FinancialSnapshot.objects.filter(symbol=symbol).update(net_income_growth=D(growth[0]), revenue_growth=D(growth[1]))
+        map_with_price(symbol)
+        return valuation(symbol, False, today=jdatetime.date(1405, 9, 27))
+
+    def test_core_profit_and_margin(self):
+        v = self.company()
+        self.assertEqual((v["ttm_net_income"], v["ttm_operating_profit"], v["ttm_revenue"]), (D(140_000_000), D(170_000_000), D(1_100_000_000)))
+        self.assertAlmostEqual(float(v["core_share"]), 170 / 140, places=6)
+        self.assertAlmostEqual(float(v["net_margin"]), 140 / 1100, places=6)
+        self.assertFalse(v["non_operating_profit"])
+        self.assertNotIn("non-operating", v["note"])
+
+    def test_net_income_far_above_operating_profit_is_flagged(self):
+        v = self.company(op=(20_000_000, 5_000_000, 40_000_000))          # ttm operating profit 55M vs net income 140M
+        self.assertTrue(v["non_operating_profit"])
+        self.assertIn("more than 2x operating profit", v["note"])
+
+    def test_profit_with_an_operating_loss_is_flagged(self):
+        v = self.company(op=(-10_000_000, -5_000_000, -20_000_000))
+        self.assertTrue(v["non_operating_profit"])
+        self.assertIn("despite an operating loss", v["note"])
+
+    def test_missing_operating_line_means_unknown_not_false(self):
+        v = self.company(op=None)
+        self.assertIsNone(v["non_operating_profit"])
+        self.assertIsNone(v["core_share"])
+
+    def test_profit_jump_needs_weak_revenue_growth(self):
+        self.assertTrue(self.company(growth=(5, 0.1))["profit_jump"])
+        self.assertIn("profit up 500%", self.company(growth=(5, 0.1), symbol="ل")["note"])
+        self.assertFalse(self.company(growth=(5, 1.0), symbol="م")["profit_jump"])      # revenue doubled: a real jump
+        self.assertFalse(self.company(growth=(1, 0.0), symbol="ن")["profit_jump"])      # +100% is not flagged

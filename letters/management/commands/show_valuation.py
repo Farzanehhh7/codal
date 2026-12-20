@@ -21,7 +21,7 @@ class Command(BaseCommand):
         symbols = o["symbol"] or list(
             SymbolMapping.objects.filter(status__in=["matched", "manual"]).order_by("symbol").values_list("symbol", flat=True))
         scopes = list(SCOPES) if o["scope"] == "both" else [o["scope"]]
-        self.stdout.write("symbol | scope | period | m | price date | close | eps(ours) | eps(tsetmc) | eps/tsetmc | P/E | P/B | mcap(B rial) | note")
+        self.stdout.write("symbol | scope | period | m | price date | close | eps(ours) | eps(tsetmc) | eps/tsetmc | P/E | P/B | mcap(B rial) | op/net | margin | note")
         shown = 0
         for sym in symbols:
             for scope in scopes:
@@ -31,7 +31,8 @@ class Command(BaseCommand):
                 self.stdout.write(
                     f"{v['symbol']} | {scope[:4]} | {v['period_end']} | {v['period_months']} | {v['price_date'] or '-'} | "
                     f"{f(v['close'], 0)} | {f(v['eps'], 0)} | {f(v['tsetmc_eps'], 0)} | {f(v['eps_vs_tsetmc'])} | "
-                    f"{f(v['pe'], 1)} | {f(v['pb'])} | {f(v['market_cap'] / 1000 if v['market_cap'] is not None else None, 0)} | {v['note']}"
+                    f"{f(v['pe'], 1)} | {f(v['pb'])} | {f(v['market_cap'] / 1000 if v['market_cap'] is not None else None, 0)} | "
+                    f"{f(v['core_share'])} | {f(v['net_margin'])} | {v['note']}"
                 )
                 shown += 1
             if shown >= o["limit"]:

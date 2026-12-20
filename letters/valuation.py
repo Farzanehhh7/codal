@@ -17,6 +17,7 @@ from django.db.models import Max
 
 from .excel_html import clean_text, squash
 from .market_models import DailyPrice, SymbolMapping
+from .metrics import INCOME
 from .models import FinancialSnapshot, StatementLine
 
 _DATE = re.compile(r"(\d{4})/(\d{2})/(\d{2})")
@@ -116,6 +117,71 @@ def period_age_months(period_end, today=None):
     return (today.year * 12 + today.month) - (int(m.group(1)) * 12 + int(m.group(2)))
 
 
+def _ttm_from_line(line, symbol, consolidated, snap, letter, field):
+    """-> (ttm in rials or None, notes). `field`: the FinancialSnapshot attribute holding the same item for annual statements."""
+    notes, unit = [], letter.unit_rials
+    dates = header_dates(line.table.headers)
+    labels = [c for j, c in enumerate(line.table.headers) if j and not squash(c).startswith("درصدتغییر")]
+    ttm, note = ttm_value(line.v1, line.v2, line.v3, snap.period_months, dates, labels)
+    rials = None
+    if ttm is not None:
+        rials = ttm * unit
+        if note:
+            notes.append(note)
+        # The fiscal-year column of an interim letter is the figure as printed THEN. If the audited annual
+        # statement of that year came out later, it supersedes it (e.g. a year that went from 38.3 to 12.4 million).
+        fy = _annual_for(symbol, consolidated, snap)
+        if fy is not None and fy.published_at > snap.published_at and getattr(fy, field) is not None:
+            rials = (line.v1 - line.v2) * unit + getattr(fy, field) * _MILLION
+            notes.append(f"last fiscal year from the newer annual letter {fy.letter.tracing_no}")
+    elif note == MISSING_COLUMN and line.v3 is None and line.v2 is not None and dates[:2] and all(dates[:2]) \
+            and dates[1][0] == dates[0][0] - 1 and dates[1][1] == dates[0][1]:
+        ann = _annual_snapshot(symbol, consolidated, dates[0], snap.period_months)
+        if ann is None or getattr(ann, field) is None:
+            notes.append("no parsed annual statement for the last fiscal year")
+        else:
+            rials = (line.v1 - line.v2) * unit + getattr(ann, field) * _MILLION
+            notes.append(f"last fiscal year from annual letter {ann.letter.tracing_no}")
+    else:
+        notes.append(note)
+    return rials, notes
+
+
+def _earnings_quality(out, symbol, consolidated, snap, letter, notes):
+    """Fills ttm_revenue, ttm_operating_profit, net_margin, core_share and two flags:
+    non_operating_profit (net income > 2x operating profit, or profit despite an operating loss) and
+    profit_jump (profit up > 300% on the same period last year while revenue grew < 50%). None = cannot tell."""
+    for name, label, field in (("ttm_operating_profit", INCOME["operating_profit"], "operating_profit"),
+                               ("ttm_revenue", INCOME["revenue"], "revenue")):
+        line = _line(letter, consolidated, squash(label))
+        if line is not None:
+            rials, _ = _ttm_from_line(line, symbol, consolidated, snap, letter, field)
+            out[name] = None if rials is None else rials / _MILLION
+    ni, op, rev = out["ttm_net_income"], out["ttm_operating_profit"], out["ttm_revenue"]
+    if ni is not None and rev and rev > 0:
+        out["net_margin"] = ni / rev
+    if ni is not None and ni > 0 and op is not None:
+        out["core_share"] = op / ni
+        out["non_operating_profit"] = op <= 0 or ni > 2 * op
+        if out["non_operating_profit"]:
+            notes.append("net income is more than 2x operating profit (non-operating gains?)" if op > 0
+                         else "profit despite an operating loss (non-operating gains?)")
+    out["net_income_growth"], out["revenue_growth"] = snap.net_income_growth, snap.revenue_growth
+    ng, rg = snap.net_income_growth, snap.revenue_growth
+    if ng is not None and ng > 3:
+        out["profit_jump"] = rg is None or rg < Decimal("0.5")
+        if out["profit_jump"]:
+            notes.append(f"profit up {ng * 100:.0f}% on last year's same period while revenue grew only "
+                         + ("n/a" if rg is None else f"{rg * 100:.0f}%"))
+    elif ng is not None:
+        out["profit_jump"] = False
+
+
+def _line(letter, consolidated, key):
+    return (StatementLine.objects.filter(letter=letter, kind="income", is_consolidated=consolidated, label_key=key)
+            .select_related("table").order_by("table_id", "order").first())
+
+
 def valuation(symbol, consolidated, market_date=None, today=None):
     """Valuation dict for one Codal symbol and scope, or None when there is no snapshot or no mapped instrument.
     Money: million rials; eps / price: rials. `market_date` = newest price date in the database (for staleness);
@@ -138,6 +204,8 @@ def valuation(symbol, consolidated, market_date=None, today=None):
         "sector_pe": inst.sector_pe, "pe_vs_sector": None, "avg_value_20d": None, "price_age_days": None,
         "period_age_months": period_age_months(snap.period_end_jalali, today), "base_market": any(w in (inst.board or "") for w in BASE_MARKET_WORDS),
         "stale_price": False, "stale_statements": False,
+        "ttm_revenue": None, "ttm_operating_profit": None, "net_margin": None, "core_share": None,
+        "non_operating_profit": None, "profit_jump": None, "net_income_growth": None, "revenue_growth": None,
     }
     notes = []
     if market_date is None:
@@ -152,37 +220,14 @@ def valuation(symbol, consolidated, market_date=None, today=None):
         out["market_cap"] = price.close * inst.shares / _MILLION
     else:
         notes.append("no traded price" if not price else "shares unknown")
-    line = (StatementLine.objects.filter(letter=letter, kind="income", is_consolidated=consolidated, label_key=NET_INCOME_KEY)
-            .select_related("table").order_by("table_id", "order").first())
+    line = _line(letter, consolidated, NET_INCOME_KEY)
     if line is None:
         notes.append("no net income line")
     elif not letter.unit_rials:
         notes.append("unit unknown")
     else:
-        dates = header_dates(line.table.headers)
-        labels = [c for j, c in enumerate(line.table.headers) if j and not squash(c).startswith("درصدتغییر")]
-        ttm, note = ttm_value(line.v1, line.v2, line.v3, snap.period_months, dates, labels)
-        ttm_rials = None
-        if ttm is not None:
-            ttm_rials = ttm * letter.unit_rials
-            if note:
-                notes.append(note)
-            # The fiscal-year column of an interim letter is the figure as printed THEN. If the audited annual
-            # statement of that year came out later, it supersedes it (e.g. a year that went from 38.3 to 12.4 million).
-            fy = _annual_for(symbol, consolidated, snap)
-            if fy is not None and fy.published_at > snap.published_at:
-                ttm_rials = (line.v1 - line.v2) * letter.unit_rials + fy.net_income * _MILLION
-                notes.append(f"last fiscal year from the newer annual letter {fy.letter.tracing_no}")
-        elif note == MISSING_COLUMN and line.v3 is None and line.v2 is not None and dates[:2] and all(dates[:2]) \
-                and dates[1][0] == dates[0][0] - 1 and dates[1][1] == dates[0][1]:
-            ann = _annual_snapshot(symbol, consolidated, dates[0], snap.period_months)
-            if ann is None:
-                notes.append("no parsed annual statement for the last fiscal year")
-            else:
-                ttm_rials = (line.v1 - line.v2) * letter.unit_rials + ann.net_income * _MILLION
-                notes.append(f"last fiscal year from annual letter {ann.letter.tracing_no}")
-        else:
-            notes.append(note)
+        ttm_rials, line_notes = _ttm_from_line(line, symbol, consolidated, snap, letter, "net_income")
+        notes.extend(line_notes)
         if ttm_rials is not None:
             out["ttm_net_income"] = ttm_rials / _MILLION
             if inst.shares:
@@ -193,6 +238,7 @@ def valuation(symbol, consolidated, market_date=None, today=None):
                     notes.append("loss-making (no P/E)")
                 if inst.estimated_eps:
                     out["eps_vs_tsetmc"] = out["eps"] / inst.estimated_eps
+            _earnings_quality(out, symbol, consolidated, snap, letter, notes)
     if out["market_cap"] is not None and snap.equity and snap.equity > 0:
         out["pb"] = out["market_cap"] / snap.equity
     if out["pe"] is not None and inst.sector_pe and inst.sector_pe > 0 and snap.entity_type != "fund":

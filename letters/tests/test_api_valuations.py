@@ -24,8 +24,8 @@ def fixed_age(period_end, today=None):
 
 
 def company(symbol, no, v, close, sector_pe=None, board="بازار اول (تابلوی اصلی) بورس", price_date=date(2026, 12, 16),
-            value=500_000_000_000, months=6, period_end="1405/06/31"):
-    add_letter(symbol, no, months, period_end, H6, *[D(x) for x in v])
+            value=500_000_000_000, months=6, period_end="1405/06/31", extra=None):
+    add_letter(symbol, no, months, period_end, H6, *[D(x) for x in v], extra=extra)
     inst = Instrument.objects.create(ins_code=symbol, symbol=symbol, shares=10_000_000_000, sector_pe=sector_pe, board=board)
     SymbolMapping.objects.create(symbol=symbol, instrument=inst, status="matched")
     DailyPrice.objects.create(instrument=inst, date=price_date, close=D(close), last=D(close), first=D(close), high=D(close),
@@ -88,6 +88,14 @@ class ValuationApiTests(TestCase):
         self.assertIsNone(r["ن"]["pe_vs_sector"])
         self.assertTrue(r["ن"]["base_market"])
         self.assertNotIn("ن", self.symbols(self.get(exclude_base="true")))
+
+    def test_quality_filter_drops_suspicious_earnings(self):
+        company("ش", 9, (60_000_000, 20_000_000, 100_000_000), 100_000, extra={"سود(زیان) عملیاتی": (5_000_000, 1_000_000, 10_000_000)})
+        self.assertIn("ش", self.symbols(self.get()))
+        self.assertNotIn("ش", self.symbols(self.get(quality="true")))
+        row = {x["symbol"]: x for x in self.get().json()["results"]}["ش"]
+        self.assertTrue(row["non_operating_profit"])
+        self.assertAlmostEqual(row["core_share"], 14 / 140, places=6)
 
     def test_below_sector(self):
         self.assertEqual(self.symbols(self.get(below_sector="true")), ["الف"])      # ب: 20 > sector 15; others have no sector P/E

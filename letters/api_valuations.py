@@ -4,7 +4,8 @@ Filters: scope=standalone|consolidated (default standalone), symbol (comma list)
 operating|other|fund; default operating,other, i.e. funds are left out unless asked for), pe_min, pe_max, pb_max,
 below_sector=true (P/E under the sector P/E), min_avg_value_b (average daily traded value, billion rials),
 fresh=true (drop stale price / stale statements), exclude_base=true (drop base/negotiated-market symbols),
-audited=true (current period audited), ordering=pe|pb|market_cap|avg_value|pe_vs_sector (prefix - for descending).
+audited=true (current period audited), quality=true (drop earnings that look non-operating or like a one-off jump),
+ordering=pe|pb|market_cap|avg_value|pe_vs_sector (prefix - for descending).
 Money is in million rials unless a name says otherwise (`avg_value_b` is billion rials); eps and price in rials.
 """
 from decimal import Decimal, InvalidOperation
@@ -57,6 +58,10 @@ def row(v):
         "avg_value_b": _f(v["avg_value_20d"] / _BILLION_IN_MILLION) if v["avg_value_20d"] is not None else None,
         "price_age_days": v["price_age_days"], "period_age_months": v["period_age_months"],
         "stale_price": v["stale_price"], "stale_statements": v["stale_statements"], "base_market": v["base_market"],
+        "ttm_revenue": _f(v["ttm_revenue"]), "ttm_operating_profit": _f(v["ttm_operating_profit"]),
+        "net_margin": _f(v["net_margin"]), "core_share": _f(v["core_share"]),
+        "revenue_growth": _f(v["revenue_growth"]), "net_income_growth": _f(v["net_income_growth"]),
+        "non_operating_profit": v["non_operating_profit"], "profit_jump": v["profit_jump"],
         "note": v["note"],
     }
 
@@ -71,6 +76,7 @@ class ValuationList(ListAPIView):
             raise serializers.ValidationError({"detail": "scope must be consolidated or standalone"})
         pe_min, pe_max, pb_max, min_value = _num(p, "pe_min"), _num(p, "pe_max"), _num(p, "pb_max"), _num(p, "min_avg_value_b")
         below, fresh, base, audited = _bool(p.get("below_sector")), _bool(p.get("fresh")), _bool(p.get("exclude_base")), _bool(p.get("audited"))
+        quality = _bool(p.get("quality"))
         if p.get("entity_type"):
             entity_types = [x.strip() for x in p["entity_type"].split(",") if x.strip()]
             if any(x not in ENTITY_TYPES for x in entity_types):
@@ -107,6 +113,8 @@ class ValuationList(ListAPIView):
             if base and r["base_market"]:
                 continue
             if audited and r["audited"] is not True:
+                continue
+            if quality and (r["non_operating_profit"] or r["profit_jump"]):
                 continue
             rows.append(r)
         present = [r for r in rows if r[key] is not None]
