@@ -63,21 +63,38 @@ def backfill_symbol(client, symbol, since, letter_type=LETTER_TYPE, reporting_ty
     return {"pages": pages, "found": found, "new": new}
 
 
+def _usable(letter) -> bool:
+    """Downloaded AND parsed into at least one statement line. A newer filing of the same period can be an unreadable
+    variant (seen: «مجموعه» filings with tables but no lines, amendments with empty files)."""
+    return letter.detail_status == Letter.DetailStatus.DONE and letter.parsed_at is not None and letter.lines.exists()
+
+
+def _next_download(letters_newest_first):
+    """The letter to download for one period: the newest PENDING one that comes before any usable letter."""
+    for l in letters_newest_first:
+        if _usable(l):
+            return None
+        if l.detail_status == Letter.DetailStatus.PENDING:
+            return l
+    return None
+
+
 def pending_letters(symbol, since, k):
     """Letters worth downloading for a symbol. Only the company's OWN statements count (a bank files dozens for its
-    subsidiaries; those are stored but not needed). Per distinct period (period end, months, scope) only the newest
-    letter matters (it may be an amendment). Picks the newest `k` periods PLUS the newest annual statement (banks
-    need it for TTM), and returns those still pending."""
-    newest = {}
+    subsidiaries; those are stored but not needed). Letters are grouped per period (period end, months, scope), newest
+    first. The newest `k` periods PLUS the newest annual statement are considered (banks need it for TTM); for each,
+    the next letter to download is returned unless a usable one already exists."""
+    groups = {}
     for l in Letter.objects.filter(symbol=symbol, letter_code=STATEMENT_CODE, has_excel=True, published_at__gte=since,
                                    subject_company="").order_by("-published_at"):
-        newest.setdefault((l.period_end_jalali, l.period_months, l.is_consolidated), l)
-    ordered = sorted(newest.values(), key=lambda l: (l.period_end_jalali, l.published_at), reverse=True)
-    chosen = ordered[:k]
-    annual = next((l for l in ordered if l.period_months == 12), None)
+        groups.setdefault((l.period_end_jalali, l.period_months, l.is_consolidated), []).append(l)
+    keys = sorted(groups, key=lambda key: (key[0], groups[key][0].published_at), reverse=True)
+    chosen = keys[:k]
+    annual = next((key for key in keys if key[1] == 12), None)
     if annual is not None and annual not in chosen:
         chosen.append(annual)
-    return [l for l in chosen if l.detail_status == Letter.DetailStatus.PENDING]
+    picks = [_next_download(groups[key]) for key in chosen]
+    return [l for l in picks if l is not None]
 
 
 def download_and_parse(client, letter) -> bool:
@@ -104,11 +121,11 @@ def download_and_parse(client, letter) -> bool:
 
 
 def symbols_needing_statements(symbols, since, k):
-    """Symbols with fewer than k parsed OWN statement letters in the window."""
+    """Symbols with fewer than k USABLE (parsed, with statement lines) OWN statement letters in the window."""
     need = []
     for s in symbols:
         have = Letter.objects.filter(symbol=s, letter_code=STATEMENT_CODE, parsed_at__isnull=False, published_at__gte=since,
-                                     subject_company="").count()
+                                     subject_company="", lines__isnull=False).distinct().count()
         if have < k:
             need.append(s)
     return need

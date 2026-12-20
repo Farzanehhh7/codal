@@ -12,7 +12,7 @@ from django.utils import timezone
 from letters import backfill
 from letters.client import CodalRateLimited
 from letters.market_models import Instrument, SymbolMapping
-from letters.models import Letter
+from letters.models import Letter, StatementLine, StatementTable
 
 FIX = Path(__file__).resolve().parent.parent / "fixtures" / "backfill_page.json"
 
@@ -34,6 +34,11 @@ class FakeCodal:
     def download(self, url):
         self.downloads.append(url)
         return b"<html><body></body></html>"
+
+
+def add_line(letter):
+    t = StatementTable.objects.create(letter=letter, order=0, kind="income", rows=[])
+    StatementLine.objects.create(table=t, letter=letter, kind="income", order=0, label="x", label_key="x")
 
 
 def since_all():
@@ -142,6 +147,8 @@ class CommandTests(TestCase):
         self.mapped()
         self.run_cmd("--since-days", "2000")
         Letter.objects.update(parsed_at=timezone.now())
+        for l in Letter.objects.all():
+            add_line(l)
         out, _, _ = self.run_cmd("--since-days", "2000", "--per-symbol", "2")
         self.assertIn("nothing to do", out)
         out, _, _ = self.run_cmd("--since-days", "2000", "--per-symbol", "2", "--all")
@@ -204,5 +211,54 @@ class SubsidiaryCrowdingTests(TestCase):
 
     def test_subsidiary_statements_do_not_count_as_enough(self):
         Letter.objects.update(parsed_at=timezone.now())            # all three parsed: one own, two subsidiaries
+        for l in Letter.objects.all():
+            add_line(l)
         self.assertEqual(backfill.symbols_needing_statements(["سامان"], since_all(), 2), ["سامان"])
         self.assertEqual(backfill.symbols_needing_statements(["سامان"], since_all(), 1), [])
+
+    def test_parsed_letters_without_lines_do_not_count(self):
+        Letter.objects.update(parsed_at=timezone.now())
+        self.assertEqual(backfill.symbols_needing_statements(["سامان"], since_all(), 1), ["سامان"])
+
+
+class UnusableNewestLetterTests(TestCase):
+    """Real case (بورس، درازک، سقاین): the newest filing of a period is a «مجموعه» variant with tables but no lines,
+    while the older, normal filing of the same period was never downloaded."""
+
+    def mk(self, no, day, status, lines=False, parsed=True):
+        l = Letter.objects.create(
+            tracing_no=no, symbol="ب", company_name="x", title="t", letter_code="ن-10", raw={}, has_excel=True,
+            published_at=f"2026-12-{day:02d}T10:00:00Z", period_months=6, period_end_jalali="1405/06/31",
+            detail_status=status, parsed_at=timezone.now() if parsed else None)
+        if lines:
+            t = StatementTable.objects.create(letter=l, order=0, kind="income", rows=[])
+            StatementLine.objects.create(table=t, letter=l, kind="income", order=0, label="x", label_key="x")
+        return l
+
+    def numbers(self):
+        return [l.tracing_no for l in backfill.pending_letters("ب", since_all(), 4)]
+
+    def test_a_done_letter_without_lines_does_not_hide_the_older_pending_one(self):
+        self.mk(2, 10, "done")                                  # newest: parsed, 0 lines
+        self.mk(1, 5, "pending", parsed=False)
+        self.assertEqual(self.numbers(), [1])
+
+    def test_a_usable_letter_satisfies_the_period(self):
+        self.mk(2, 10, "done", lines=True)
+        self.mk(1, 5, "pending", parsed=False)
+        self.assertEqual(self.numbers(), [])
+
+    def test_a_pending_newest_letter_is_taken_first(self):
+        self.mk(2, 10, "pending", parsed=False)
+        self.mk(1, 5, "pending", parsed=False)
+        self.assertEqual(self.numbers(), [2])
+
+    def test_failed_letters_are_skipped(self):
+        self.mk(3, 12, "failed", parsed=False)
+        self.mk(2, 10, "pending", parsed=False)
+        self.assertEqual(self.numbers(), [2])
+
+    def test_nothing_left_when_every_variant_is_unusable(self):
+        self.mk(2, 10, "done")
+        self.mk(1, 5, "done")
+        self.assertEqual(self.numbers(), [])
