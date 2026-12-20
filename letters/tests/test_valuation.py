@@ -13,7 +13,7 @@ from letters.excel_html import squash
 from letters.market_models import DailyPrice, Instrument, SymbolMapping
 from letters.metrics import compute_snapshots
 from letters.models import Letter, StatementLine, StatementTable
-from letters.valuation import header_dates, ttm_value, valuation
+from letters.valuation import UNVERIFIED, header_dates, ttm_value, valuation
 
 H6 = ["شرح", "دوره منتهی به 1405/06/31", "تجدید ارائه شده دوره منتهی به 1404/06/31",
       "تجدید ارائه شده دوره منتهی به 1404/12/29", "درصد تغییر"]
@@ -40,7 +40,6 @@ class HeaderAndTtmTests(TestCase):
 
     def test_refuses_when_headers_do_not_prove_the_columns(self):
         ok = [(1405, 6, 31), (1404, 6, 31), (1404, 12, 29)]
-        self.assertIsNone(ttm_value(D(1), D(1), D(1), 6, [(1405, 6, 31), (1403, 6, 31), (1404, 12, 29)])[0])   # col 2 two years back
         self.assertIsNone(ttm_value(D(1), D(1), D(1), 6, [(1405, 6, 31), (1404, 6, 31), (1405, 3, 31)])[0])    # col 3 is a quarter, not a year end
         self.assertIsNone(ttm_value(D(1), D(1), D(1), 6, [(1405, 6, 31), None, (1404, 12, 29)])[0])
         self.assertIsNone(ttm_value(D(1), None, D(1), 6, ok)[0])
@@ -267,3 +266,27 @@ class EarningsQualityTests(TestCase):
         v = self.company(rev=(50_000_000, 30_000_000, 80_000_000), symbol="و")          # ttm revenue 100M, net income 140M
         self.assertAlmostEqual(float(v["net_margin"]), 1.4, places=6)
         self.assertIn("net income exceeds revenue", v["note"])
+
+
+class FilerTypoTests(TestCase):
+    """کگل (real): the 9-month letter labels column 2 «1403/09/30» although the numbers are the same period last year."""
+    H_KAGOL = ["شرح", "دوره منتهی به 1405/06/31", "تجدید ارائه شده دوره منتهی به 1403/09/30",
+               "تجدید ارائه شده دوره منتهی به 1404/09/30", "درصد تغییر"]
+
+    def test_wrong_column_2_label_gives_an_unverified_number(self):
+        v, note = ttm_value(D(122191150), D(95514665), D(153304023), 9, header_dates(self.H_KAGOL))
+        self.assertEqual((v, note), (D(179980508), UNVERIFIED))
+
+    def test_column_3_must_still_be_a_fiscal_year_end(self):
+        v, _ = ttm_value(D(1), D(1), D(1), 9, [(1405, 6, 31), (1403, 9, 30), (1405, 3, 31)])      # a quarter, not a year end
+        self.assertIsNone(v)
+        v, _ = ttm_value(D(1), D(1), D(1), 6, [(1405, 6, 31), (1403, 6, 31), (1404, 12, 29)])     # col 2 two years back, col 3 fine
+        self.assertEqual(v, D(1))
+
+    def test_valuation_marks_it(self):
+        add_letter("ک", 1, 9, "1405/06/31", self.H_KAGOL, D(122191150), D(95514665), D(153304023))
+        map_with_price("ک")
+        v = valuation("ک", False, today=jdatetime.date(1405, 9, 27))
+        self.assertTrue(v["unverified"])
+        self.assertEqual(v["ttm_net_income"], D(179980508))
+        self.assertIn("UNVERIFIED", v["note"])

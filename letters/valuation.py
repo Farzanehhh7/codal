@@ -47,6 +47,7 @@ def _months_between(later, earlier) -> int:
 
 MISSING_COLUMN = "missing comparative column"
 UNDATED = "headers undated: columns identified by wording"
+UNVERIFIED = "UNVERIFIED: column 2 does not read as the same period last year (filer typo?)"
 
 
 def ttm_value(v1, v2, v3, period_months, dates, labels=()):
@@ -69,10 +70,12 @@ def ttm_value(v1, v2, v3, period_months, dates, labels=()):
         return None, "column headers carry no dates"
     if not (d1 and d2 and d3):
         return None, "column headers carry no dates"
-    if not (d2[0] == d1[0] - 1 and d2[1] == d1[1]):
-        return None, "column 2 is not the same period last year"
     if _months_between(d1, d3) != period_months:
         return None, "column 3 is not the last fiscal year end"
+    if not (d2[0] == d1[0] - 1 and d2[1] == d1[1]):
+        # Some filers print wrong dates in column 2 (seen: کگل, «1403/09/30» for a period ending 1405/06/31) while the
+        # numbers are right. The fiscal-year column is proven, so give the number but mark it unverified.
+        return v1 + v3 - v2, UNVERIFIED
     return v1 + v3 - v2, ""
 
 
@@ -202,7 +205,7 @@ def valuation(symbol, consolidated, market_date=None, today=None):
         "pb": None, "market_cap": None, "eps_vs_tsetmc": None, "note": "",
         "sector_pe": inst.sector_pe, "pe_vs_sector": None, "avg_value_20d": None, "price_age_days": None,
         "period_age_months": period_age_months(snap.period_end_jalali, today), "base_market": any(w in (inst.board or "") for w in BASE_MARKET_WORDS),
-        "stale_price": False, "stale_statements": False,
+        "stale_price": False, "stale_statements": False, "unverified": False,
         "ttm_revenue": None, "ttm_operating_profit": None, "net_margin": None, "core_share": None,
         "non_operating_profit": None, "profit_jump": None, "net_income_growth": None, "revenue_growth": None,
     }
@@ -227,6 +230,7 @@ def valuation(symbol, consolidated, market_date=None, today=None):
     else:
         ttm_rials, line_notes = _ttm_from_line(line, symbol, consolidated, snap, letter, "net_income")
         notes.extend(line_notes)
+        out["unverified"] = UNVERIFIED in line_notes
         if ttm_rials is not None:
             out["ttm_net_income"] = ttm_rials / _MILLION
             if inst.shares:
