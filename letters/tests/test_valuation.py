@@ -171,3 +171,33 @@ class RealWorldVariantsTests(TestCase):
         v = valuation("سامان", False)
         self.assertIsNone(v["pe"])
         self.assertIn("no parsed annual statement", v["note"])
+
+
+H_ANNUAL = ["شرح", "دوره منتهی به", "تجدید ارائه شده سال مالی منتهی به", "درصد تغییر"]
+
+
+class AnnualSupersedesInterimTests(TestCase):
+    """Real case (زکوثر): the 6-month letter printed FY1404 as 38,290,714; the annual letter published LATER says 12,448,859."""
+
+    def interim(self, no):
+        return add_letter("زکوثر", no, 6, "1405/06/31", H_UNDATED, D(-3497008), D(-486650), D(38290714))
+
+    def annual(self, no):
+        return add_letter("زکوثر", no, 12, "1404/12/29", H_ANNUAL, D(12448859), D(17601616), None)
+
+    def test_newer_annual_replaces_the_interim_fiscal_year_column(self):
+        self.interim(1)
+        self.annual(2)                       # published later
+        map_with_price("زکوثر")
+        v = valuation("زکوثر", False, today=jdatetime.date(1405, 9, 27))
+        self.assertEqual(v["period_months"], 6)
+        self.assertEqual(v["ttm_net_income"], D(9438501))          # -3,497,008 + 486,650 + 12,448,859
+        self.assertIn("newer annual letter 2", v["note"])
+
+    def test_older_annual_does_not_override_the_interim_column(self):
+        self.annual(1)                       # published BEFORE the interim: the interim's column is the restated one
+        self.interim(2)
+        map_with_price("زکوثر")
+        v = valuation("زکوثر", False, today=jdatetime.date(1405, 9, 27))
+        self.assertEqual(v["ttm_net_income"], D(35280356))          # -3,497,008 + 486,650 + 38,290,714
+        self.assertNotIn("newer annual", v["note"])

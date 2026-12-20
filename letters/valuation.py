@@ -83,6 +83,14 @@ def prior_year_end(d1, period_months):
     return y, m
 
 
+def _annual_for(symbol, consolidated, snap):
+    """The company's annual statement of the fiscal year preceding snapshot `snap` (None if not parsed)."""
+    m = _DATE.search(snap.period_end_jalali or "")
+    if not m or snap.period_months not in (3, 6, 9):
+        return None
+    return _annual_snapshot(symbol, consolidated, tuple(int(x) for x in m.groups()), snap.period_months)
+
+
 def _annual_snapshot(symbol, consolidated, d1, period_months):
     y, m = prior_year_end(d1, period_months)
     return (FinancialSnapshot.objects.filter(symbol=symbol, is_consolidated=consolidated, subject_company="", period_months=12,
@@ -159,6 +167,12 @@ def valuation(symbol, consolidated, market_date=None, today=None):
             ttm_rials = ttm * letter.unit_rials
             if note:
                 notes.append(note)
+            # The fiscal-year column of an interim letter is the figure as printed THEN. If the audited annual
+            # statement of that year came out later, it supersedes it (e.g. a year that went from 38.3 to 12.4 million).
+            fy = _annual_for(symbol, consolidated, snap)
+            if fy is not None and fy.published_at > snap.published_at:
+                ttm_rials = (line.v1 - line.v2) * letter.unit_rials + fy.net_income * _MILLION
+                notes.append(f"last fiscal year from the newer annual letter {fy.letter.tracing_no}")
         elif note == MISSING_COLUMN and line.v3 is None and line.v2 is not None and dates[:2] and all(dates[:2]) \
                 and dates[1][0] == dates[0][0] - 1 and dates[1][1] == dates[0][1]:
             ann = _annual_snapshot(symbol, consolidated, dates[0], snap.period_months)
