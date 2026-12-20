@@ -224,7 +224,8 @@ class EarningsQualityTests(TestCase):
         add_letter(symbol, self.n, 6, "1405/06/31", H6, *[D(x) for x in ni], extra=extra)
         if growth is not None:
             from letters.models import FinancialSnapshot
-            FinancialSnapshot.objects.filter(symbol=symbol).update(net_income_growth=D(growth[0]), revenue_growth=D(growth[1]))
+            FinancialSnapshot.objects.filter(symbol=symbol).update(net_income_growth=D(growth[0]),
+                                                                    revenue_growth=None if growth[1] is None else D(growth[1]))
         map_with_price(symbol)
         return valuation(symbol, False, today=jdatetime.date(1405, 9, 27))
 
@@ -256,3 +257,13 @@ class EarningsQualityTests(TestCase):
         self.assertIn("profit up 500%", self.company(growth=(5, 0.1), symbol="ل")["note"])
         self.assertFalse(self.company(growth=(5, 1.0), symbol="م")["profit_jump"])      # revenue doubled: a real jump
         self.assertFalse(self.company(growth=(1, 0.0), symbol="ن")["profit_jump"])      # +100% is not flagged
+
+    def test_unknown_revenue_growth_never_flags_a_jump(self):
+        v = self.company(growth=(8, None), symbol="هـ")
+        self.assertIsNone(v["profit_jump"])
+        self.assertNotIn("profit up", v["note"])
+
+    def test_net_income_above_revenue_is_noted(self):
+        v = self.company(rev=(50_000_000, 30_000_000, 80_000_000), symbol="و")          # ttm revenue 100M, net income 140M
+        self.assertAlmostEqual(float(v["net_margin"]), 1.4, places=6)
+        self.assertIn("net income exceeds revenue", v["note"])

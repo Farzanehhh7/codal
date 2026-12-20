@@ -168,13 +168,12 @@ def _earnings_quality(out, symbol, consolidated, snap, letter, notes):
                          else "profit despite an operating loss (non-operating gains?)")
     out["net_income_growth"], out["revenue_growth"] = snap.net_income_growth, snap.revenue_growth
     ng, rg = snap.net_income_growth, snap.revenue_growth
-    if ng is not None and ng > 3:
-        out["profit_jump"] = rg is None or rg < Decimal("0.5")
+    if ng is not None and rg is not None:        # without a revenue line (holdings, banks) a "jump vs revenue" says nothing
+        out["profit_jump"] = ng > 3 and rg < Decimal("0.5")
         if out["profit_jump"]:
-            notes.append(f"profit up {ng * 100:.0f}% on last year's same period while revenue grew only "
-                         + ("n/a" if rg is None else f"{rg * 100:.0f}%"))
-    elif ng is not None:
-        out["profit_jump"] = False
+            notes.append(f"profit up {ng * 100:.0f}% on last year's same period while revenue grew only {rg * 100:.0f}%")
+    if out["net_margin"] is not None and out["net_margin"] > 1:
+        notes.append("net income exceeds revenue (investment-type income, or the revenue line is incomplete)")
 
 
 def _line(letter, consolidated, key):
