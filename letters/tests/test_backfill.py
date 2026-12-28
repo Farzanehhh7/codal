@@ -10,7 +10,7 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from letters import backfill
-from letters.client import CodalRateLimited
+from letters.client import CodalRateLimited, CodalUnavailable
 from letters.market_models import Instrument, SymbolMapping
 from letters.models import Letter, StatementLine, StatementTable
 
@@ -49,7 +49,7 @@ class BackfillSymbolTests(TestCase):
     def test_keeps_only_statement_letters_of_that_symbol(self):
         c = FakeCodal()
         res = backfill.backfill_symbol(c, "خکاوه", since_all())
-        self.assertEqual(res, {"pages": 1, "found": 2, "new": 2})
+        self.assertEqual(res, {"pages": 1, "found": 2, "new": 2, "updated": 0, "skipped": 0, "failed": 0})
         self.assertEqual(set(Letter.objects.values_list("tracing_no", flat=True)), {1649919, 1640001})
         self.assertEqual(c.calls[0], (1, {"Symbol": "خکاوه", "LetterType": "6"}))
         self.assertEqual(backfill.backfill_symbol(c, "خکاوه", since_all())["new"], 0)        # idempotent
@@ -91,7 +91,11 @@ class DownloadTests(TestCase):
             ok = backfill.download_and_parse(c, Letter.objects.get(tracing_no=1649919))
         self.assertTrue(ok)
         pl.assert_called_once()
-        self.assertEqual(Letter.objects.get(tracing_no=1649919).detail_status, "done")
+        letter = Letter.objects.get(tracing_no=1649919)
+        self.assertEqual(
+            (letter.detail_status, letter.download_status, letter.parse_status),
+            ("done", "downloaded", "done"),
+        )
 
     def test_rate_limit_propagates_and_letter_stays_pending(self):
         class Limited(FakeCodal):
@@ -99,13 +103,64 @@ class DownloadTests(TestCase):
                 raise CodalRateLimited("429")
         with self.assertRaises(CodalRateLimited):
             backfill.download_and_parse(Limited(), Letter.objects.get(tracing_no=1649919))
-        self.assertEqual(Letter.objects.get(tracing_no=1649919).detail_status, "pending")
+        letter = Letter.objects.get(tracing_no=1649919)
+        self.assertEqual(letter.detail_status, "pending")
+        self.assertEqual(letter.download_attempts, 0)   # transient errors consume no attempt
 
-    def test_failed_parse_returns_false_but_keeps_file_status(self):
-        with tempfile.TemporaryDirectory() as d, override_settings(MEDIA_ROOT=d), self.assertLogs("letters.backfill", "ERROR"), \
+    def test_unavailable_propagates_and_letter_stays_pending(self):
+        class Down(FakeCodal):
+            def download(self, url):
+                raise CodalUnavailable("timeout")
+        with self.assertRaises(CodalUnavailable):
+            backfill.download_and_parse(Down(), Letter.objects.get(tracing_no=1649919))
+        letter = Letter.objects.get(tracing_no=1649919)
+        self.assertEqual((letter.detail_status, letter.download_status), ("pending", "pending"))
+        self.assertEqual(letter.download_attempts, 0)
+        self.assertIn("CodalUnavailable", letter.last_error)
+
+    def test_failed_parse_is_retryable_not_done(self):
+        with tempfile.TemporaryDirectory() as d, override_settings(MEDIA_ROOT=d), self.assertLogs("letters.services", "ERROR"), \
                 mock.patch("letters.backfill.parse_letter", side_effect=ValueError("bad")):
             self.assertFalse(backfill.download_and_parse(FakeCodal(), Letter.objects.get(tracing_no=1649919)))
-        self.assertEqual(Letter.objects.get(tracing_no=1649919).detail_status, "done")
+        letter = Letter.objects.get(tracing_no=1649919)
+        self.assertEqual(letter.detail_status, "pending")        # not DONE: it will be retried
+        self.assertEqual(letter.download_status, "downloaded")   # the file did arrive
+        self.assertEqual(letter.parse_status, "failed")
+        self.assertEqual(letter.parse_attempts, 1)
+        self.assertIsNotNone(letter.next_retry_at)
+        self.assertIn("bad", letter.last_error)
+
+    def test_empty_download_is_retryable_not_done(self):
+        class Empty(FakeCodal):
+            def download(self, url):
+                return b""
+        with tempfile.TemporaryDirectory() as d, override_settings(MEDIA_ROOT=d), self.assertLogs("letters.services", "ERROR"):
+            self.assertFalse(backfill.download_and_parse(Empty(), Letter.objects.get(tracing_no=1649919)))
+        letter = Letter.objects.get(tracing_no=1649919)
+        self.assertEqual((letter.detail_status, letter.download_status), ("pending", "failed"))
+        self.assertEqual(letter.download_attempts, 1)
+
+    def test_parse_without_statement_lines_is_not_done(self):
+        result = {"tables": 2, "lines": 0, "unit": None, "unit_source": "", "snapshots": 0}
+        with tempfile.TemporaryDirectory() as d, override_settings(MEDIA_ROOT=d), self.assertLogs("letters.services", "ERROR"), \
+                mock.patch("letters.backfill.parse_letter", return_value=result):
+            self.assertFalse(backfill.download_and_parse(FakeCodal(), Letter.objects.get(tracing_no=1649919)))
+        letter = Letter.objects.get(tracing_no=1649919)
+        self.assertEqual((letter.detail_status, letter.parse_status), ("pending", "failed"))
+
+    def test_attempts_eventually_exhaust(self):
+        class Broken(FakeCodal):
+            def download(self, url):
+                raise ValueError("boom")
+        letter = Letter.objects.get(tracing_no=1649919)
+        for _ in range(Letter.MAX_DETAIL_ATTEMPTS):
+            with self.assertLogs("letters.services", "ERROR"):
+                self.assertFalse(backfill.download_and_parse(Broken(), letter))
+            letter.refresh_from_db()
+        self.assertEqual(letter.detail_status, "failed")
+        self.assertEqual(letter.download_attempts, Letter.MAX_DETAIL_ATTEMPTS)
+        self.assertIsNone(letter.next_retry_at)
+        self.assertFalse(letter.detail_retryable)
 
 
 class CommandTests(TestCase):
@@ -159,6 +214,24 @@ class CommandTests(TestCase):
         out, _, fake = self.run_cmd("--since-days", "2000", "--no-download")
         self.assertIn("downloaded=0", out)
         self.assertEqual(fake.downloads, [])
+
+    def test_unavailable_symbol_does_not_stop_the_run(self):
+        self.mapped()
+        self.mapped("الف")
+
+        class Flaky(FakeCodal):
+            def fetch_page(self, page, **extra):
+                if extra.get("Symbol") == "الف":
+                    raise CodalUnavailable("timeout")
+                return super().fetch_page(page, **extra)
+
+        out, err = StringIO(), StringIO()
+        with tempfile.TemporaryDirectory() as d, override_settings(MEDIA_ROOT=d), \
+                mock.patch("letters.management.commands.backfill_statements.CodalClient", return_value=Flaky()), \
+                mock.patch("letters.backfill.parse_letter"):
+            call_command("backfill_statements", "--since-days", "2000", "--all", stdout=out, stderr=err)
+        self.assertIn("الف: Codal unavailable", err.getvalue())
+        self.assertIn("خکاوه: pages=1 found=2 new=2 downloaded=2 parsed=2", out.getvalue())
 
 
 class RealSamanPageTests(TestCase):
@@ -253,10 +326,19 @@ class UnusableNewestLetterTests(TestCase):
         self.mk(1, 5, "pending", parsed=False)
         self.assertEqual(self.numbers(), [2])
 
-    def test_failed_letters_are_skipped(self):
-        self.mk(3, 12, "failed", parsed=False)
+    def test_failed_letters_are_skipped_once_attempts_run_out(self):
+        exhausted = self.mk(3, 12, "failed", parsed=False)
+        exhausted.download_attempts = Letter.MAX_DETAIL_ATTEMPTS
+        exhausted.save(update_fields=["download_attempts"])
         self.mk(2, 10, "pending", parsed=False)
         self.assertEqual(self.numbers(), [2])
+
+    def test_failed_letter_with_attempts_left_is_retried_first(self):
+        failed = self.mk(3, 12, "pending", parsed=False)
+        failed.download_status, failed.download_attempts = "failed", 1
+        failed.save(update_fields=["download_status", "download_attempts"])
+        self.mk(2, 10, "pending", parsed=False)
+        self.assertEqual(self.numbers(), [3])
 
     def test_nothing_left_when_every_variant_is_unusable(self):
         self.mk(2, 10, "done")

@@ -3,7 +3,7 @@ from collections import Counter
 from django.core.management.base import BaseCommand
 
 from letters import backfill
-from letters.client import CodalClient, CodalFlagged, CodalRateLimited
+from letters.client import CodalClient, CodalFlagged, CodalRateLimited, CodalUnavailable
 from letters.excel_html import clean_text
 from letters.market_models import SymbolMapping
 from letters.parsing import norm
@@ -40,17 +40,28 @@ class Command(BaseCommand):
             if o["dry_run"]:
                 return self._dry_run(client, symbols[0], o)
             for sym in symbols:
-                res = backfill.backfill_symbol(client, sym, since, o["letter_type"], o["reporting_type"], o["pages"])
-                done = parsed = 0
-                if not o["no_download"]:
-                    for letter in backfill.pending_letters(sym, since, o["per_symbol"]):
-                        done += 1
-                        parsed += backfill.download_and_parse(client, letter)
-                self.stdout.write(f"{sym}: pages={res['pages']} found={res['found']} new={res['new']} downloaded={done} parsed={parsed}")
+                try:
+                    res = backfill.backfill_symbol(client, sym, since, o["letter_type"], o["reporting_type"], o["pages"])
+                    done = parsed = 0
+                    if not o["no_download"]:
+                        for letter in backfill.pending_letters(sym, since, o["per_symbol"]):
+                            done += 1
+                            parsed += backfill.download_and_parse(client, letter)
+                except CodalUnavailable as e:
+                    # Transient: this symbol's letters stay PENDING for the next
+                    # run; the remaining symbols still get their chance.
+                    self.stderr.write(f"{sym}: Codal unavailable ({e}); skipped for now, will retry next run.")
+                    continue
+                self.stdout.write(
+                    f"{sym}: pages={res['pages']} found={res['found']} new={res['new']} downloaded={done} parsed={parsed} "
+                    f"updated={res['updated']} skipped={res['skipped']} failed={res['failed']}"
+                )
         except CodalFlagged:
             self.stderr.write("Codal flagged us (IsAttacker). Stop and wait before the next run.")
         except CodalRateLimited:
             self.stderr.write("Codal returned 429. Wait ~10 minutes, then run again (finished symbols are skipped).")
+        except CodalUnavailable as e:
+            self.stderr.write(f"Codal unavailable ({e}). Try again in a few minutes.")
 
     def _dry_run(self, client, symbol, o):
         extra = backfill.search_params(symbol, o["letter_type"], o["reporting_type"])

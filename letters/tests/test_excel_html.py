@@ -10,7 +10,7 @@ from django.test import TestCase, override_settings
 
 from letters.excel_html import classify, detect_unit, parse_html_excel, parse_number, squash
 from letters.models import Letter, StatementLine, StatementTable
-from letters.services import parse_letter
+from letters.services import EmptyReportError, parse_letter
 
 HEAD = '<tr><th>شرح</th><th>دوره منتهي به ۱۴۰۵/۰۶/۳۱</th><th>تجديد ارائه شده دوره منتهي به ۱۴۰۴/۰۶/۳۱</th><th>تجديد ارائه شده دوره منتهي به ۱۴۰۴/۱۲/۲۹</th><th>درصد تغيير</th></tr>'
 AUD = '<tr><td></td><td>حسابرسی شده</td><td>حسابرسی شده</td><td>حسابرسی شده</td><td></td></tr>'
@@ -129,12 +129,22 @@ class ParseLetterTests(TestCase):
             l.refresh_from_db()
             self.assertIsNotNone(l.parsed_at)
 
-    def test_empty_report_marks_parsed(self):
+    def test_empty_report_is_not_marked_parsed(self):
         with tempfile.TemporaryDirectory() as d, override_settings(MEDIA_ROOT=d):
             l = self.make_letter(EMPTY_REPORT.encode("utf-8"))
-            self.assertEqual(parse_letter(l), {"tables": 0, "lines": 0, "unit": None, "unit_source": "", "snapshots": 0})
+            with self.assertRaises(EmptyReportError):
+                parse_letter(l)
             l.refresh_from_db()
-            self.assertIsNotNone(l.parsed_at)
+            self.assertIsNone(l.parsed_at)
+            self.assertNotEqual(l.detail_status, "done")
+
+    def test_empty_file_is_not_marked_parsed(self):
+        with tempfile.TemporaryDirectory() as d, override_settings(MEDIA_ROOT=d):
+            l = self.make_letter(b"")
+            with self.assertRaises(EmptyReportError):
+                parse_letter(l)
+            l.refresh_from_db()
+            self.assertIsNone(l.parsed_at)
 
 
 class RealWorldQuirksTests(TestCase):

@@ -1,8 +1,10 @@
 import logging
 
+from django.core.files.base import ContentFile
 from django.db import transaction
 from django.utils import timezone
 
+from .client import CodalRateLimited, CodalUnavailable
 from .excel_html import detect_unit, parse_html_excel
 from .metrics import compute_snapshots
 from .models import Letter, StatementLine, StatementTable
@@ -10,54 +12,143 @@ from .parsing import item_to_fields, parse_title
 
 log = logging.getLogger(__name__)
 
+# Fields refreshed from Codal on every sync; anything else on the row (download/
+# parse state, parsed tables, unit) is ours and is not overwritten by a re-sync.
+_METADATA_FIELDS = [
+    "serial", "symbol", "company_name", "title", "letter_code", "published_at",
+    "has_html", "has_pdf", "has_excel", "has_attachment", "url", "pdf_url",
+    "excel_url", "raw", "is_amendment", "is_consolidated", "is_audited",
+    "period_months", "period_end_jalali", "subject_company",
+]
 
-def store_items(items: list[dict]) -> int:
-    """Insert unseen letters. Returns number of NEW letters. Idempotent on tracing_no."""
-    ids = [it["TracingNo"] for it in items]
-    existing = set(Letter.objects.filter(tracing_no__in=ids).values_list("tracing_no", flat=True))
-    new_objs = []
-    for it in items:
-        if it["TracingNo"] in existing:
-            continue
+
+def _tracing_no(item) -> int:
+    if not isinstance(item, dict):
+        raise ValueError(f"letter item is not an object: {type(item).__name__}")
+    value = item.get("TracingNo")
+    if isinstance(value, bool) or value is None:
+        raise ValueError("letter item has no TracingNo")
+    return int(value)  # raises for non-numeric values
+
+
+def store_items(items: list[dict]) -> dict:
+    """Store one page of Codal search items, upserting letters we already know.
+
+    A known letter whose metadata changed (e.g. an Excel file appeared after we
+    first saw it, or its url/title changed) is updated in place; if the Excel
+    file itself is new/changed, its download/parse state is reset so the new
+    file is fetched. One bad item never sinks the rest of the batch.
+
+    Returns {"new": n, "updated": n, "skipped": n, "failed": n}, where skipped
+    counts unchanged letters and duplicates inside the batch.
+    """
+    counts = {"new": 0, "updated": 0, "skipped": 0, "failed": 0}
+    unique = {}
+    for item in items or []:
         try:
-            new_objs.append(Letter(**item_to_fields(it)))
+            tracing_no = _tracing_no(item)
+        except (TypeError, ValueError):
+            counts["failed"] += 1
+            log.exception("could not read TracingNo from letter item %r", item)
+            continue
+        if tracing_no in unique:
+            counts["skipped"] += 1  # duplicate inside the batch; the last copy wins
+        unique[tracing_no] = {**item, "TracingNo": tracing_no}
+
+    existing = {l.tracing_no: l for l in Letter.objects.filter(tracing_no__in=unique)}
+    for tracing_no, item in unique.items():
+        try:
+            fields = item_to_fields(item)
         except Exception:
-            log.exception("could not parse letter %s", it.get("TracingNo"))
-    Letter.objects.bulk_create(new_objs, ignore_conflicts=True)
-    return len(new_objs)
+            counts["failed"] += 1
+            log.exception("could not parse letter %s", tracing_no)
+            continue
+        letter = existing.get(tracing_no)
+        try:
+            with transaction.atomic():
+                if letter is None:
+                    Letter.objects.create(**fields)
+                    counts["new"] += 1
+                elif _update_letter(letter, fields):
+                    counts["updated"] += 1
+                else:
+                    counts["skipped"] += 1
+        except Exception:
+            counts["failed"] += 1
+            log.exception("could not store letter %s", tracing_no)
+    return counts
+
+
+def _update_letter(letter, fields) -> bool:
+    """Apply refreshed metadata to a known letter. True if anything changed."""
+    changed = [f for f in _METADATA_FIELDS if getattr(letter, f) != fields[f]]
+    if not changed:
+        return False
+    had_excel = letter.has_excel
+    for f in changed:
+        setattr(letter, f, fields[f])
+    # A new/changed Excel file (or a letter we had skipped/failed that now has
+    # one) must go through download+parse again instead of staying DONE/FAILED
+    # on the strength of the old file.
+    excel_changed = "excel_url" in changed or (not had_excel and letter.has_excel)
+    revive = letter.detail_status in (Letter.DetailStatus.SKIPPED, Letter.DetailStatus.FAILED) and bool(
+        {"has_excel", "excel_url", "letter_code"} & set(changed)
+    )
+    update_fields = list(changed)
+    if excel_changed and letter.parsed_at is not None:
+        letter.parsed_at = None
+        update_fields.append("parsed_at")
+    letter.save(update_fields=update_fields)
+    if excel_changed or revive:
+        letter.reset_detail_state()
+    return True
 
 
 def sync_latest(client, max_pages=5, stop_after_empty_pages=2) -> dict:
-    """Walk newest-first pages; stop after N consecutive pages with nothing new."""
-    total_new = pages = empty_streak = 0
+    """Walk newest-first pages; stop after N consecutive pages with nothing new or changed."""
+    totals = {"pages": 0, "new": 0, "updated": 0, "skipped": 0, "failed": 0}
+    empty_streak = 0
     for page in range(1, max_pages + 1):
         data = client.fetch_page(page)
         items = data.get("Letters", [])
         if not items:
             break
-        pages += 1
-        new = store_items(items)
-        total_new += new
-        empty_streak = 0 if new else empty_streak + 1
+        totals["pages"] += 1
+        counts = store_items(items)
+        for key in ("new", "updated", "skipped", "failed"):
+            totals[key] += counts[key]
+        empty_streak = 0 if (counts["new"] or counts["updated"] or counts["failed"]) else empty_streak + 1
         if empty_streak >= stop_after_empty_pages:
             break
-    return {"pages": pages, "new": total_new}
+    return totals
 
 
 class UnsupportedFormat(Exception):
     pass
 
 
+class EmptyReportError(Exception):
+    """The downloaded file held no usable report (empty, or no tables/lines)."""
+
+
 def parse_letter(letter) -> dict:
-    """Parse letter.excel_file (Codal's HTML-Excel) into tables, lines and snapshots. Idempotent."""
+    """Parse letter.excel_file (Codal's HTML-Excel) into tables, lines and snapshots. Idempotent.
+
+    Raises EmptyReportError for an empty file or one with no tables, leaving any
+    previously parsed tables untouched and parsed_at unset.
+    """
     if not letter.excel_file:
         raise ValueError(f"letter {letter.tracing_no} has no excel_file")
     with letter.excel_file.open("rb") as f:
         raw = f.read()
+    if not raw.strip():
+        raise EmptyReportError(f"letter {letter.tracing_no}: downloaded file is empty")
     if raw[:2] == b"PK":
         raise UnsupportedFormat("real .xlsx file; this parser handles Codal's HTML-Excel only")
     text = raw.decode("utf-8", errors="replace")
     tables = parse_html_excel(text)
+    if not tables:
+        raise EmptyReportError(f"letter {letter.tracing_no}: no tables in downloaded file")
 
     unit_text, unit_rials = detect_unit(text)
     if unit_rials:
@@ -92,4 +183,53 @@ def parse_letter(letter) -> dict:
             setattr(letter, k, v)
         letter.save(update_fields=["parsed_at", "unit_text", "unit_rials", "unit_source", *meta])
         n_snap = compute_snapshots(letter)
+        letter.mark_parsed()
     return {"tables": len(tables), "lines": n_lines, "unit": unit_text or None, "unit_source": unit_source, "snapshots": n_snap}
+
+
+def download_and_parse_letter(client, letter, parse_fn=None, require_lines=False) -> dict:
+    """Download (if needed) and parse one letter's Excel file, recording the outcome.
+
+    Transient network errors (CodalRateLimited/CodalUnavailable) are re-raised
+    with the letter left PENDING and no attempt consumed. Ordinary download or
+    parse errors are recorded on the letter (see Letter.record_detail_failure)
+    and reported as {"downloaded": bool, "parsed": False, "failed": True}; the
+    letter stays retryable until its attempts run out. A letter whose parse
+    failed is re-downloaded on the next attempt, in case Codal fixed the file.
+    """
+    parse_fn = parse_fn or parse_letter
+    downloaded = False
+    needs_download = (
+        not letter.excel_file
+        or letter.download_status != Letter.DownloadStatus.DOWNLOADED
+        or letter.parse_status == Letter.ParseStatus.FAILED
+    )
+    if needs_download:
+        try:
+            content = client.download(letter.excel_url)
+            if not content or not content.strip():
+                raise EmptyReportError(f"letter {letter.tracing_no}: download returned an empty file")
+        except (CodalRateLimited, CodalUnavailable) as e:
+            letter.record_detail_failure("download", e, transient=True)
+            raise
+        except Exception as e:
+            log.exception("excel download failed for %s", letter.tracing_no)
+            letter.record_detail_failure("download", e)
+            return {"downloaded": False, "parsed": False, "failed": True}
+        ext = "xlsx" if content[:2] == b"PK" else "html"
+        letter.excel_file.save(f"{letter.tracing_no}.{ext}", ContentFile(content), save=False)
+        letter.mark_downloaded()
+        downloaded = True
+    try:
+        result = parse_fn(letter)
+        if isinstance(result, dict):
+            if not result.get("tables"):
+                raise EmptyReportError(f"letter {letter.tracing_no}: no tables in downloaded file")
+            if require_lines and not result.get("lines"):
+                raise EmptyReportError(f"letter {letter.tracing_no}: no statement lines in downloaded file")
+    except Exception as e:
+        log.exception("parsing failed for %s", letter.tracing_no)
+        letter.record_detail_failure("parse", e)
+        return {"downloaded": downloaded, "parsed": False, "failed": True}
+    letter.mark_parsed()
+    return {"downloaded": downloaded, "parsed": True, "failed": False}

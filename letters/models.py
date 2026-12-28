@@ -1,12 +1,31 @@
+from datetime import timedelta
+
 from django.db import models
+from django.utils import timezone
 
 
 class Letter(models.Model):
     """One Codal disclosure (نامه / اطلاعیه). Amendments are separate letters."""
 
+    # A stage (download or parse) is retried at most this many times for ordinary
+    # errors. Transient network errors (CodalUnavailable / 429) do not count.
+    MAX_DETAIL_ATTEMPTS = 5
+
     class DetailStatus(models.TextChoices):
         PENDING = "pending", "pending"
         SKIPPED = "skipped", "skipped"   # not a letter type we download details for
+        DONE = "done", "done"
+        FAILED = "failed", "failed"
+
+    class DownloadStatus(models.TextChoices):
+        PENDING = "pending", "pending"
+        SKIPPED = "skipped", "skipped"
+        DOWNLOADED = "downloaded", "downloaded"
+        FAILED = "failed", "failed"
+
+    class ParseStatus(models.TextChoices):
+        PENDING = "pending", "pending"
+        SKIPPED = "skipped", "skipped"
         DONE = "done", "done"
         FAILED = "failed", "failed"
 
@@ -35,9 +54,23 @@ class Letter(models.Model):
     subject_company = models.CharField(max_length=255, blank=True)  # statements of ANOTHER company filed under this symbol
 
     raw = models.JSONField()  # original item, so we can re-parse later without refetching
+    # detail_status is the overall state kept for compatibility: DONE only once the
+    # file is downloaded AND parsed; FAILED only once a stage has exhausted its
+    # retries. The two stage statuses below say where the letter actually stands.
     detail_status = models.CharField(
         max_length=10, choices=DetailStatus.choices, default=DetailStatus.PENDING, db_index=True
     )
+    download_status = models.CharField(
+        max_length=10, choices=DownloadStatus.choices, default=DownloadStatus.PENDING, db_index=True
+    )
+    parse_status = models.CharField(
+        max_length=10, choices=ParseStatus.choices, default=ParseStatus.PENDING, db_index=True
+    )
+    download_attempts = models.PositiveSmallIntegerField(default=0)
+    parse_attempts = models.PositiveSmallIntegerField(default=0)
+    last_error = models.TextField(blank=True)        # last download/parse error, for operators
+    last_attempt_at = models.DateTimeField(null=True, blank=True)
+    next_retry_at = models.DateTimeField(null=True, blank=True, db_index=True)
     excel_file = models.FileField(upload_to="excel/", blank=True)
     first_seen_at = models.DateTimeField(auto_now_add=True)
     parsed_at = models.DateTimeField(null=True, blank=True)  # when the Excel/HTML was parsed
@@ -51,6 +84,98 @@ class Letter(models.Model):
 
     def __str__(self):
         return f"{self.tracing_no} {self.symbol} {self.letter_code}"
+
+    # --- download/parse state transitions ---------------------------------
+    # Each method saves the letter. DONE (overall) is reached only through
+    # mark_parsed(); a failure leaves the letter PENDING (retryable) until the
+    # stage has used up MAX_DETAIL_ATTEMPTS ordinary attempts.
+
+    @property
+    def detail_retryable(self) -> bool:
+        """True while another download/parse attempt may still be made."""
+        if self.detail_status in (self.DetailStatus.DONE, self.DetailStatus.SKIPPED):
+            return False
+        return (self.download_attempts < self.MAX_DETAIL_ATTEMPTS
+                and self.parse_attempts < self.MAX_DETAIL_ATTEMPTS)
+
+    def _save_state(self):
+        self.save(update_fields=[
+            "detail_status", "download_status", "parse_status", "download_attempts",
+            "parse_attempts", "last_error", "last_attempt_at", "next_retry_at", "excel_file",
+        ])
+
+    def mark_downloaded(self):
+        self.download_status = self.DownloadStatus.DOWNLOADED
+        self.download_attempts = 0
+        if self.parse_status != self.ParseStatus.DONE:
+            self.parse_status = self.ParseStatus.PENDING
+            self.detail_status = self.DetailStatus.PENDING
+        self.last_error = ""
+        self.next_retry_at = None
+        self._save_state()
+
+    def mark_parsed(self):
+        self.download_status = self.DownloadStatus.DOWNLOADED
+        self.parse_status = self.ParseStatus.DONE
+        self.detail_status = self.DetailStatus.DONE
+        self.parse_attempts = 0
+        self.last_error = ""
+        self.next_retry_at = None
+        self._save_state()
+
+    def mark_skipped(self):
+        self.download_status = self.DownloadStatus.SKIPPED
+        self.parse_status = self.ParseStatus.SKIPPED
+        self.detail_status = self.DetailStatus.SKIPPED
+        self.next_retry_at = None
+        self._save_state()
+
+    def reset_detail_state(self):
+        """Back to square one (e.g. Codal published an Excel file/url after we gave up)."""
+        self.download_status = self.DownloadStatus.PENDING
+        self.parse_status = self.ParseStatus.PENDING
+        self.detail_status = self.DetailStatus.PENDING
+        self.download_attempts = 0
+        self.parse_attempts = 0
+        self.last_error = ""
+        self.next_retry_at = None
+        self._save_state()
+
+    def record_detail_failure(self, stage: str, exc: BaseException, *, transient: bool = False):
+        """Record a download/parse failure.
+
+        Transient errors (timeout, connection error, 429) keep the letter PENDING
+        without consuming an attempt. Ordinary errors consume one of
+        MAX_DETAIL_ATTEMPTS attempts with exponential backoff; the letter becomes
+        FAILED overall only when those run out.
+        """
+        now = timezone.now()
+        self.last_attempt_at = now
+        self.last_error = f"{stage}: {type(exc).__name__}: {exc}"[:1000]
+        if transient:
+            if stage == "download" and self.download_status != self.DownloadStatus.DOWNLOADED:
+                self.download_status = self.DownloadStatus.PENDING
+            if self.detail_status != self.DetailStatus.DONE:
+                self.detail_status = self.DetailStatus.PENDING
+            self.next_retry_at = None  # pacing is left to the caller/scheduler
+            self._save_state()
+            return
+        if stage == "download":
+            self.download_attempts += 1
+            self.download_status = self.DownloadStatus.FAILED
+            attempts = self.download_attempts
+        else:
+            self.parse_attempts += 1
+            self.parse_status = self.ParseStatus.FAILED
+            attempts = self.parse_attempts
+        if attempts >= self.MAX_DETAIL_ATTEMPTS:
+            self.detail_status = self.DetailStatus.FAILED
+            self.next_retry_at = None
+        else:
+            self.detail_status = self.DetailStatus.PENDING
+            backoff = min(timedelta(minutes=10) * 2 ** (attempts - 1), timedelta(hours=6))
+            self.next_retry_at = now + backoff
+        self._save_state()
 
 
 class StatementTable(models.Model):

@@ -18,8 +18,8 @@ class ReadOnlyAdmin(admin.ModelAdmin):
 
 @admin.register(Letter)
 class LetterAdmin(ReadOnlyAdmin):
-    list_display = ("tracing_no", "symbol", "letter_code", "published_at", "subject_company", "is_amendment", "detail_status", "parsed_at")
-    list_filter = ("letter_code", "is_amendment", "is_consolidated", "detail_status", "unit_source")
+    list_display = ("tracing_no", "symbol", "letter_code", "published_at", "subject_company", "is_amendment", "detail_status", "download_status", "parse_status", "parsed_at")
+    list_filter = ("letter_code", "is_amendment", "is_consolidated", "detail_status", "download_status", "parse_status", "unit_source")
     search_fields = ("symbol", "company_name", "title", "tracing_no", "subject_company")
     exclude = ("raw",)
 

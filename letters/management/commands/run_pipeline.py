@@ -41,5 +41,6 @@ class Command(BaseCommand):
                 parsed += 1
             except Exception as e:  # keep going; report at the end
                 failed += 1
+                letter.record_detail_failure("parse", e)
                 self.stderr.write(f"parse failed for {letter.tracing_no}: {e!r}")
         self.stdout.write(self.style.SUCCESS(f"parse (leftovers): ok={parsed} failed={failed}"))

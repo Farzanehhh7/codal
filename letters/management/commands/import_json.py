@@ -14,5 +14,8 @@ class Command(BaseCommand):
     def handle(self, *args, **opts):
         with open(opts["path"], encoding="utf-8") as f:
             data = json.load(f)
-        n = store_items(data["Letters"])
-        self.stdout.write(self.style.SUCCESS(f"imported {n} new letters"))
+        counts = store_items(data["Letters"])
+        self.stdout.write(self.style.SUCCESS(
+            f"imported {counts['new']} new letters "
+            f"(updated={counts['updated']} skipped={counts['skipped']} failed={counts['failed']})"
+        ))

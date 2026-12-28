@@ -24,6 +24,7 @@ class Command(BaseCommand):
             try:
                 res = parse_letter(letter)
             except Exception as e:
+                letter.record_detail_failure("parse", e)
                 self.stderr.write(f"{letter.tracing_no} {letter.symbol}: ERROR {e!r}")
                 continue
             self.stdout.write(f"{letter.tracing_no} {letter.symbol} {letter.letter_code}: {res}")

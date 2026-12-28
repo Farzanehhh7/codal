@@ -9,14 +9,13 @@ cannot pollute the database.
 import logging
 from datetime import timedelta
 
-from django.core.files.base import ContentFile
 from django.utils import timezone
 
-from .client import CodalRateLimited
+from .client import CodalRateLimited, CodalUnavailable  # noqa: F401  (re-exported for callers/tests)
 from .excel_html import squash
 from .models import Letter
 from .parsing import norm, parse_jalali_dt
-from .services import parse_letter, store_items
+from .services import download_and_parse_letter, parse_letter, store_items
 
 log = logging.getLogger(__name__)
 
@@ -54,27 +53,33 @@ def fetch_statement_items(client, symbol, since, letter_type=LETTER_TYPE, report
 
 
 def backfill_symbol(client, symbol, since, letter_type=LETTER_TYPE, reporting_type=REPORTING_TYPE, max_pages=10) -> dict:
-    pages = found = new = 0
+    totals = {"pages": 0, "found": 0, "new": 0, "updated": 0, "skipped": 0, "failed": 0}
     for page, kept, _ in fetch_statement_items(client, symbol, since, letter_type, reporting_type, max_pages):
-        pages += 1
-        found += len(kept)
+        totals["pages"] += 1
+        totals["found"] += len(kept)
         if kept:
-            new += store_items(kept)
-    return {"pages": pages, "found": found, "new": new}
+            counts = store_items(kept)
+            for key in ("new", "updated", "skipped", "failed"):
+                totals[key] += counts[key]
+    return totals
 
 
 def _usable(letter) -> bool:
     """Downloaded AND parsed into at least one statement line. A newer filing of the same period can be an unreadable
     variant (seen: «مجموعه» filings with tables but no lines, amendments with empty files)."""
-    return letter.detail_status == Letter.DetailStatus.DONE and letter.parsed_at is not None and letter.lines.exists()
+    return letter.parsed_at is not None and letter.lines.exists()
 
 
 def _next_download(letters_newest_first):
-    """The letter to download for one period: the newest PENDING one that comes before any usable letter."""
+    """The letter to download for one period: the newest retryable one that comes before any usable letter.
+
+    Letters that failed but still have attempts left are retried; letters that
+    exhausted their attempts (or were skipped) are passed over for older variants.
+    """
     for l in letters_newest_first:
         if _usable(l):
             return None
-        if l.detail_status == Letter.DetailStatus.PENDING:
+        if l.detail_retryable:
             return l
     return None
 
@@ -98,26 +103,15 @@ def pending_letters(symbol, since, k):
 
 
 def download_and_parse(client, letter) -> bool:
-    """Same steps as tasks.download_pending_excels for one letter. Raises CodalRateLimited; other errors mark FAILED."""
-    try:
-        content = client.download(letter.excel_url)
-        ext = "xlsx" if content[:2] == b"PK" else "html"
-        letter.excel_file.save(f"{letter.tracing_no}.{ext}", ContentFile(content), save=False)
-        letter.detail_status = Letter.DetailStatus.DONE
-    except CodalRateLimited:
-        raise
-    except Exception:
-        log.exception("excel download failed for %s", letter.tracing_no)
-        letter.detail_status = Letter.DetailStatus.FAILED
-    letter.save()
-    if letter.detail_status != Letter.DetailStatus.DONE:
-        return False
-    try:
-        parse_letter(letter)
-    except Exception:
-        log.exception("parsing failed for %s", letter.tracing_no)
-        return False
-    return True
+    """Same steps as tasks.download_pending_excels for one letter.
+
+    Transient errors (CodalRateLimited, CodalUnavailable) propagate with the
+    letter left PENDING. Other download/parse errors are recorded on the
+    letter and retried on a later run until its attempts run out; a statement
+    letter counts as done only once it parsed into statement lines.
+    """
+    outcome = download_and_parse_letter(client, letter, parse_fn=parse_letter, require_lines=True)
+    return outcome["parsed"]
 
 
 def symbols_needing_statements(symbols, since, k):
