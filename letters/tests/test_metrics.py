@@ -93,6 +93,27 @@ class SnapshotTests(TestCase):
         compute_snapshots(other)
         self.assertEqual(FinancialSnapshot.objects.get(letter=other).entity_type, "other")
 
+    def test_bank_income_labels(self):
+        # Banks (e.g. وبملت) print «جمع درآمدهای عملیاتی» instead of «درآمدهای عملیاتی»
+        # and have no cost-of-sales/gross-profit lines; revenue and margins must still compute.
+        l = mk_letter(4)
+        add(l, "income", False, [
+            ("درآمد تسهیلات اعطایی و سپرده‌گذاری و اوراق بدهی", "درآمدتسهیلاتاعطاییوسپردهگذاریواوراقبدهی", 900, 700),
+            ("هزینه سود سپرده‌ها", "هزینهسودسپردهها", -500, -400),
+            ("جمع درآمدهای عملیاتی", "جمعدرآمدهایعملیاتی", 1000, 800),
+            ("سود(زیان) عملیاتی", "سود(زیان)عملیاتی", 300, 240),
+            ("سود(زیان) خالص", "سود(زیان)خالص", 250, 200),
+        ])
+        add(l, "balance", False, BAL)
+        compute_snapshots(l)
+        s = FinancialSnapshot.objects.get()
+        self.assertEqual(s.entity_type, "other")  # banks stay in the holding/bank/insurer bucket
+        self.assertEqual((s.revenue, s.operating_profit, s.net_income), (Decimal(1000), Decimal(300), Decimal(250)))
+        self.assertEqual(s.operating_margin, Decimal("0.3"))
+        self.assertEqual(s.net_margin, Decimal("0.25"))
+        self.assertEqual(s.revenue_growth, Decimal("0.25"))
+        self.assertIsNone(s.gross_margin)
+
     def test_unknown_unit_gives_ratios_but_no_money(self):
         l = mk_letter(unit_rials=None, unit_source="")
         add(l, "income", True, INC)

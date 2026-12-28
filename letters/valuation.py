@@ -156,7 +156,9 @@ def _earnings_quality(out, symbol, consolidated, snap, letter, notes):
     profit_jump (profit up > 300% on the same period last year while revenue grew < 50%). None = cannot tell."""
     for name, label, field in (("ttm_operating_profit", INCOME["operating_profit"], "operating_profit"),
                                ("ttm_revenue", INCOME["revenue"], "revenue")):
-        line = _line(letter, consolidated, squash(label))
+        aliases = label if isinstance(label, tuple) else (label,)
+        line = next((ln for alias in aliases
+                     if (ln := _line(letter, consolidated, squash(alias))) is not None), None)
         if line is not None:
             rials, _ = _ttm_from_line(line, symbol, consolidated, snap, letter, field)
             out[name] = None if rials is None else rials / _MILLION

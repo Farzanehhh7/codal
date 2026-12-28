@@ -6,12 +6,14 @@ from .forecast import extract_forecast
 from .models import FinancialSnapshot, StatementLine
 
 INCOME = {
-    "revenue": "درآمدهای عملیاتی",
+    # Banks print «جمع درآمدهای عملیاتی» (total of net facility/fee/investment income);
+    # operating companies print «درآمدهای عملیاتی». Both are the revenue line.
+    "revenue": ("درآمدهای عملیاتی", "جمع درآمدهای عملیاتی"),
     "cogs": "بهای تمام شده درآمدهای عملیاتی",
     "gross_profit": "سود(زیان) ناخالص",
-    "operating_profit": "سود(زیان) عملیاتی",
+    "operating_profit": ("سود(زیان) عملیاتی", "سود عملیاتی"),
     "finance_cost": "هزینه‌های مالی",
-    "net_income": "سود(زیان) خالص",
+    "net_income": ("سود(زیان) خالص", "سود خالص"),
 }
 BALANCE = {
     "total_assets": "جمع دارایی‌ها",
@@ -28,7 +30,10 @@ _LIMIT = Decimal(10) ** 11
 
 def _first_values(letter, kind, consolidated, names):
     """{name: (v1, v2)} using the first line with that label (labels compared without spaces/ZWNJ)."""
-    wanted = {squash(label): name for name, label in names.items()}
+    wanted = {}
+    for name, label in names.items():
+        for alias in (label if isinstance(label, tuple) else (label,)):
+            wanted.setdefault(squash(alias), name)
     qs = StatementLine.objects.filter(
         letter=letter, kind=kind, is_consolidated=consolidated, label_key__in=list(wanted)
     ).order_by("table_id", "order")
