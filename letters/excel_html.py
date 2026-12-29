@@ -214,11 +214,48 @@ def extract_audit(rows: list) -> list:
     return []
 
 
+def _two_sided_lines(rows: list) -> list[dict]:
+    """Insurers print the balance sheet two-sided (verified on البرز, 2026-12-30):
+    assets in columns 0-3 and liabilities/equity in columns 4-7 of the same rows,
+    each side label + current + comparative + % change, with no 'شرح' header."""
+    hi = next(
+        (i for i, r in enumerate(rows)
+         if len(r) >= 8 and r[0] and r[4]
+         and squash(r[3]).startswith("درصدتغییر") and squash(r[7]).startswith("درصدتغییر")),
+        None,
+    )
+    if hi is None:
+        return []
+    lines, sections = [], ["", ""]
+    for r in rows[hi + 1:]:
+        cells = list(r) + [""] * (8 - len(r))
+        for side, off in enumerate((0, 4)):
+            label = cells[off]
+            if not label:
+                continue
+            if not any(cells[off + 1:off + 4]):   # label only -> section heading
+                sections[side] = label
+                continue
+            lines.append(
+                {
+                    "order": len(lines),
+                    "section": sections[side],
+                    "label": label,
+                    "label_key": squash(label),
+                    "v1": parse_number(cells[off + 1]),
+                    "v2": parse_number(cells[off + 2]),
+                    "v3": None,
+                    "pct_change": _pct(cells[off + 3]),
+                }
+            )
+    return lines
+
+
 def extract_lines(rows: list) -> list[dict]:
     """Rows after the 'شرح' header -> lines with up to 3 value columns + % change."""
     hi = next((i for i, r in enumerate(rows) if r and squash(r[0]) == "شرح"), None)
     if hi is None:
-        return []
+        return _two_sided_lines(rows)
     header = rows[hi]
     pct_idx = next((j for j, c in enumerate(header) if squash(c).startswith("درصدتغییر")), None)
     value_idx = [j for j in range(1, len(header)) if j != pct_idx]

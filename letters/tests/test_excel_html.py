@@ -254,6 +254,31 @@ class AuditStatusTests(TestCase):
         self.assertEqual(t["audit"], [])
 
 
+class TwoSidedBalanceTests(TestCase):
+    def test_insurer_two_sided_balance_sheet(self):
+        # Shape of البرز's real balance sheet (verified 2026-12-30): assets in
+        # columns 0-3, liabilities/equity in columns 4-7, no 'شرح' header.
+        html = """<h3>ترازنامه</h3><table>
+        <tr><th>دارایی‌ها</th><th>پایان عملکرد واقعی منتهی به 1404/12/29</th><th>1403/12/30</th><th>درصد تغییرات</th>
+            <th>بدهی‌ها و حقوق مالکانه</th><th>پایان عملکرد واقعی منتهی به 1404/12/29</th><th>1403/12/30</th><th>درصد تغییرات</th></tr>
+        <tr><td>دارایی‌ها</td><td></td><td></td><td></td><td>بدهی‌ها</td><td></td><td></td><td></td></tr>
+        <tr><td>موجودی نقد</td><td>42,269,588</td><td>11,816,332</td><td>258</td>
+            <td>جمع بدهی ها</td><td>518,432,546</td><td>292,085,172</td><td>77</td></tr>
+        <tr><td></td><td></td><td></td><td></td><td>حقوق مالکانه</td><td></td><td></td><td></td></tr>
+        <tr><td>جمع دارایی‌ها</td><td>696,473,672</td><td>422,135,822</td><td>65</td>
+            <td>جمع حقوق مالکانه</td><td>178,041,126</td><td>130,050,650</td><td>37</td></tr>
+        </table>"""
+        t = parse_html_excel(html)[0]
+        self.assertEqual(t["kind"], "balance")
+        by_key = {ln["label_key"]: ln for ln in t["lines"]}
+        self.assertEqual(by_key["موجودینقد"]["v1"], Decimal("42269588"))
+        self.assertEqual(by_key["جمعداراییها"]["v1"], Decimal("696473672"))
+        self.assertEqual(by_key["جمعبدهیها"]["v1"], Decimal("518432546"))
+        self.assertEqual(by_key["جمعحقوقمالکانه"]["v2"], Decimal("130050650"))
+        self.assertNotIn("داراییها", by_key)   # section headings are not lines
+        self.assertNotIn("حقوقمالکانه", by_key)
+
+
 class CashflowHeadingTests(TestCase):
     def test_both_cashflow_headings(self):
         self.assertEqual(classify("جریان وجوه نقد", [["x"]]), "cashflow")

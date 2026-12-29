@@ -7,11 +7,11 @@ from .models import FinancialSnapshot, StatementLine
 
 INCOME = {
     # Banks print «درآمد عملیاتی» (وبملت, verified on its real statements) or
-    # «جمع درآمدهای عملیاتی»; operating companies print «درآمدهای عملیاتی».
-    # All three are the revenue line.
-    "revenue": ("درآمدهای عملیاتی", "جمع درآمدهای عملیاتی", "درآمد عملیاتی"),
+    # «جمع درآمدهای عملیاتی»; insurers print «درآمدهای بیمه‌ای» (البرز, verified
+    # 2026-12-30); operating companies print «درآمدهای عملیاتی». All are revenue.
+    "revenue": ("درآمدهای عملیاتی", "جمع درآمدهای عملیاتی", "درآمد عملیاتی", "درآمدهای بیمه‌ای"),
     "cogs": "بهای تمام شده درآمدهای عملیاتی",
-    "gross_profit": "سود(زیان) ناخالص",
+    "gross_profit": ("سود(زیان) ناخالص", "سود (زیان) ناخالص فعالیتهای بیمه‌ای"),
     "operating_profit": ("سود(زیان) عملیاتی", "سود عملیاتی"),
     "finance_cost": "هزینه‌های مالی",
     "net_income": ("سود(زیان) خالص", "سود خالص"),

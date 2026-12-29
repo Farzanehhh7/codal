@@ -135,6 +135,28 @@ class SnapshotTests(TestCase):
         self.assertEqual(s.operating_margin, Decimal("0.3"))
         self.assertEqual(s.net_margin, Decimal("0.25"))
 
+    def test_insurer_income_labels(self):
+        # البرز's real statements (verified 2026-12-30): revenue is «درآمدهای بیمه ای»
+        # and gross profit «سود (زیان) ناخالص فعالیتهای بیمه ای», with no cost of sales.
+        l = mk_letter(6)
+        add(l, "income", False, [
+            ("درآمد حق بیمه ناخالص", "درآمدحقبیمهناخالص", 900, 700),
+            ("درآمدهای بیمه ای", "درآمدهایبیمهای", 1000, 800),
+            ("خسارت و مزایای پرداختی خالص", "خسارتومزایایپرداختیخالص", -600, -500),
+            ("سود (زیان) ناخالص فعالیتهای بیمه ای", "سود(زیان)ناخالصفعالیتهایبیمهای", 400, 300),
+            ("سود (زیان) عملیاتی", "سود(زیان)عملیاتی", 300, 240),
+            ("سود (زیان) خالص", "سود(زیان)خالص", 250, 200),
+        ])
+        add(l, "balance", False, BAL)
+        compute_snapshots(l)
+        s = FinancialSnapshot.objects.get()
+        self.assertEqual(s.entity_type, "other")  # insurers stay in the bank/insurer bucket
+        self.assertEqual((s.revenue, s.gross_profit, s.net_income), (Decimal(1000), Decimal(400), Decimal(250)))
+        self.assertEqual(s.gross_margin, Decimal("0.4"))
+        self.assertEqual(s.operating_margin, Decimal("0.3"))
+        self.assertEqual(s.net_margin, Decimal("0.25"))
+        self.assertEqual(s.debt_ratio, Decimal("0.6"))
+
     def test_unknown_unit_gives_ratios_but_no_money(self):
         l = mk_letter(unit_rials=None, unit_source="")
         add(l, "income", True, INC)
