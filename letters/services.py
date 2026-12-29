@@ -105,14 +105,26 @@ def _update_letter(letter, fields) -> bool:
     return True
 
 
-def sync_latest(client, max_pages=5, stop_after_empty_pages=2) -> dict:
-    """Walk newest-first pages; stop after N consecutive pages with nothing new or changed."""
-    totals = {"pages": 0, "new": 0, "updated": 0, "skipped": 0, "failed": 0}
+def sync_latest(client, max_pages=5, stop_after_empty_pages=2, hard_max_pages=50) -> dict:
+    """Walk newest-first pages; stop after N consecutive pages with nothing new or changed.
+
+    Gap detection: if the normal page budget runs out while pages are still
+    bringing new letters (downtime or a burst of filings), stopping there would
+    silently skip every letter between the last sync and this run — the next
+    run starts at the newest page and stops on empty pages before reaching the
+    hole. So keep paging past `max_pages` until the empty streak, up to
+    `hard_max_pages`; `gap_suspected` stays True only if even that cap is hit
+    with new letters still coming, and `caught_up` says the walk reached
+    already-known letters.
+    """
+    totals = {"pages": 0, "new": 0, "updated": 0, "skipped": 0, "failed": 0,
+              "gap_suspected": False, "caught_up": False}
     empty_streak = 0
-    for page in range(1, max_pages + 1):
+    for page in range(1, hard_max_pages + 1):
         data = client.fetch_page(page)
         items = data.get("Letters", [])
         if not items:
+            totals["caught_up"] = True
             break
         totals["pages"] += 1
         counts = store_items(items)
@@ -120,7 +132,18 @@ def sync_latest(client, max_pages=5, stop_after_empty_pages=2) -> dict:
             totals[key] += counts[key]
         empty_streak = 0 if (counts["new"] or counts["updated"] or counts["failed"]) else empty_streak + 1
         if empty_streak >= stop_after_empty_pages:
+            totals["caught_up"] = True
             break
+        if page == max_pages:
+            log.warning(
+                "sync still finding new letters after %d pages; continuing to close a possible gap", max_pages
+            )
+    else:
+        totals["gap_suspected"] = True
+        log.error(
+            "sync hit the %d-page cap with new letters still coming; a gap may remain, run a backfill",
+            hard_max_pages,
+        )
     return totals
 
 

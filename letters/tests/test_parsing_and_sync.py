@@ -149,6 +149,39 @@ class StoreTests(TestCase):
         self.assertEqual(result["new"], 5)
         self.assertEqual(result["skipped"], 10)
         self.assertEqual(c.calls, 3)  # page1 new, page2 empty, page3 empty -> stop
+        self.assertTrue(result["caught_up"])
+        self.assertFalse(result["gap_suspected"])
+
+    def _page_client(self, n_pages):
+        base = load()["Letters"][0]
+
+        class FakeClient:
+            calls = 0
+            def fetch_page(self, page, **kw):
+                self.calls += 1
+                if page > n_pages:
+                    return {"Letters": []}
+                return {"Letters": [{**base, "TracingNo": 900000 + page}]}
+
+        return FakeClient()
+
+    def test_sync_extends_past_budget_to_close_gap(self):
+        # 4 pages of new letters but a budget of 2: stopping at 2 would skip pages 3-4 forever.
+        c = self._page_client(4)
+        with self.assertLogs("letters.services", "WARNING"):
+            result = sync_latest(c, max_pages=2, stop_after_empty_pages=2)
+        self.assertEqual(result["new"], 4)
+        self.assertTrue(result["caught_up"])
+        self.assertFalse(result["gap_suspected"])
+        self.assertEqual(Letter.objects.count(), 4)
+
+    def test_sync_flags_gap_at_hard_cap(self):
+        c = self._page_client(99)
+        with self.assertLogs("letters.services", "ERROR"):
+            result = sync_latest(c, max_pages=2, stop_after_empty_pages=2, hard_max_pages=3)
+        self.assertEqual(result["pages"], 3)
+        self.assertTrue(result["gap_suspected"])
+        self.assertFalse(result["caught_up"])
 
 
 class SubjectAndPeriodTests(TestCase):

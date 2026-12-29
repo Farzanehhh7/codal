@@ -21,7 +21,10 @@ log = logging.getLogger(__name__)
 )
 def sync_latest(max_pages=5):
     try:
-        return _sync_latest(CodalClient(), max_pages=max_pages)
+        result = _sync_latest(CodalClient(), max_pages=max_pages)
+        if result.get("gap_suspected"):
+            log.error("sync gap suspected: %s", result)
+        return result
     except CodalFlagged:
         log.error("Codal flagged us (IsAttacker). Skipping this run; lower the rate.")
         return {"flagged": True}
