@@ -69,7 +69,13 @@ class ProductionSettingsTests(TestCase):
         )
 
     def test_production_without_secrets_refuses_to_start(self):
-        r = self._import_settings({"DJANGO_DEBUG": "0"})
+        # Explicit empty/dev values so a developer's real .env cannot leak in.
+        r = self._import_settings({
+            "DJANGO_DEBUG": "0",
+            "DJANGO_SECRET_KEY": "dev-only-insecure-key",
+            "DJANGO_ALLOWED_HOSTS": "",
+            "CODAL_API_KEY": "",
+        })
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("DJANGO_SECRET_KEY", r.stderr)
         self.assertIn("CODAL_API_KEY", r.stderr)
