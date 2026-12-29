@@ -7,7 +7,7 @@ from django.utils import timezone
 from .client import CodalRateLimited, CodalUnavailable
 from .excel_html import detect_unit, parse_html_excel
 from .metrics import compute_snapshots
-from .models import Letter, StatementLine, StatementTable
+from .models import Letter, StatementLine, StatementTable, SyncState
 from .parsing import item_to_fields, parse_title
 from .privacy import redact_rows
 
@@ -115,12 +115,21 @@ def sync_latest(client, max_pages=5, stop_after_empty_pages=2, hard_max_pages=50
     hole. So keep paging past `max_pages` until the empty streak, up to
     `hard_max_pages`; `gap_suspected` stays True only if even that cap is hit
     with new letters still coming, and `caught_up` says the walk reached
-    already-known letters.
+    already-known letters. A capped run records where it stopped in SyncState
+    and the next run resumes there (newest letters are picked up by the run
+    after the gap closes). Verified live 2026-12-30: 980 new letters in the
+    first 50 pages, then Codal rate-limited (429) — resume is not optional.
     """
     totals = {"pages": 0, "new": 0, "updated": 0, "skipped": 0, "failed": 0,
               "gap_suspected": False, "caught_up": False}
+    state, _ = SyncState.objects.get_or_create(id=1)
+    start_page = state.resume_page if state.gap_pending and state.resume_page > 1 else 1
+    if start_page > 1:
+        log.warning("resuming sync at page %d to close a previous gap", start_page)
     empty_streak = 0
-    for page in range(1, hard_max_pages + 1):
+    last_page = start_page - 1
+    for page in range(start_page, start_page + hard_max_pages):
+        last_page = page
         data = client.fetch_page(page)
         items = data.get("Letters", [])
         if not items:
@@ -134,16 +143,19 @@ def sync_latest(client, max_pages=5, stop_after_empty_pages=2, hard_max_pages=50
         if empty_streak >= stop_after_empty_pages:
             totals["caught_up"] = True
             break
-        if page == max_pages:
+        if start_page == 1 and page == max_pages:
             log.warning(
                 "sync still finding new letters after %d pages; continuing to close a possible gap", max_pages
             )
     else:
         totals["gap_suspected"] = True
         log.error(
-            "sync hit the %d-page cap with new letters still coming; a gap may remain, run a backfill",
-            hard_max_pages,
+            "sync hit the %d-page cap with new letters still coming; a gap may remain, next sync resumes at page %d",
+            hard_max_pages, max(1, last_page - 1),
         )
+    state.gap_pending = totals["gap_suspected"]
+    state.resume_page = max(1, last_page - 1) if totals["gap_suspected"] else 1
+    state.save(update_fields=["gap_pending", "resume_page", "updated_at"])
     return totals
 
 

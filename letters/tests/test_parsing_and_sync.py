@@ -182,6 +182,31 @@ class StoreTests(TestCase):
         self.assertEqual(result["pages"], 3)
         self.assertTrue(result["gap_suspected"])
         self.assertFalse(result["caught_up"])
+        from letters.models import SyncState
+        state = SyncState.objects.get(id=1)
+        self.assertTrue(state.gap_pending)
+        self.assertEqual(state.resume_page, 2)   # last page 3, resume with one page of overlap
+
+    def test_sync_resumes_at_gap_page(self):
+        from letters.models import SyncState
+        SyncState.objects.create(id=1, gap_pending=True, resume_page=3)
+        seen = []
+        base = load()["Letters"][0]
+
+        class FakeClient:
+            def fetch_page(self, page, **kw):
+                seen.append(page)
+                if page > 4:
+                    return {"Letters": []}
+                return {"Letters": [{**base, "TracingNo": 910000 + page}]}
+
+        with self.assertLogs("letters.services", "WARNING"):
+            result = sync_latest(FakeClient(), max_pages=2, stop_after_empty_pages=2)
+        self.assertEqual(seen[0], 3)   # resumes at the gap, not at the newest page
+        self.assertTrue(result["caught_up"])
+        state = SyncState.objects.get(id=1)
+        self.assertFalse(state.gap_pending)
+        self.assertEqual(state.resume_page, 1)
 
 
 class SubjectAndPeriodTests(TestCase):

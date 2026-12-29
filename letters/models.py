@@ -293,4 +293,18 @@ class FinancialSnapshot(models.Model):
         ordering = ["-published_at", "symbol"]
         constraints = [models.UniqueConstraint(fields=["letter", "is_consolidated"], name="uniq_snapshot_letter_scope")]
 
+class SyncState(models.Model):
+    """Singleton (id=1): where an interrupted sync must resume.
+
+    When a sync hits its page cap with new letters still coming, the letters
+    beyond that page are a gap. The next sync resumes near that page instead
+    of starting at the newest page and stopping on already-known letters
+    before ever reaching the hole.
+    """
+
+    gap_pending = models.BooleanField(default=False)
+    resume_page = models.PositiveIntegerField(default=1)
+    updated_at = models.DateTimeField(auto_now=True)
+
+
 from .market_models import DailyPrice, Instrument, SymbolMapping  # noqa: E402,F401
