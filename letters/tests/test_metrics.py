@@ -114,6 +114,27 @@ class SnapshotTests(TestCase):
         self.assertEqual(s.revenue_growth, Decimal("0.25"))
         self.assertIsNone(s.gross_margin)
 
+    def test_bank_vabmellat_income_labels(self):
+        # وبملت's real statements (verified 2026-12-29) print «درآمد عملیاتی»,
+        # then «هزینه سود سپرده‌ها» and a gross-profit line, with no cost of sales.
+        l = mk_letter(5)
+        add(l, "income", False, [
+            ("درآمد تسهیلات اعطایی", "درآمدتسهیلاتاعطایی", 900, 700),
+            ("درآمد عملیاتی", "درآمدعملیاتی", 1000, 800),
+            ("هزینه سود سپرده‌ها", "هزینهسودسپردهها", -600, -500),
+            ("سود(زیان) ناخالص", "سود(زیان)ناخالص", 400, 300),
+            ("سود(زیان) عملیاتی", "سود(زیان)عملیاتی", 300, 240),
+            ("سود(زیان)خالص", "سود(زیان)خالص", 250, 200),
+        ])
+        add(l, "balance", False, BAL)
+        compute_snapshots(l)
+        s = FinancialSnapshot.objects.get()
+        self.assertEqual(s.entity_type, "other")
+        self.assertEqual((s.revenue, s.gross_profit, s.net_income), (Decimal(1000), Decimal(400), Decimal(250)))
+        self.assertEqual(s.gross_margin, Decimal("0.4"))
+        self.assertEqual(s.operating_margin, Decimal("0.3"))
+        self.assertEqual(s.net_margin, Decimal("0.25"))
+
     def test_unknown_unit_gives_ratios_but_no_money(self):
         l = mk_letter(unit_rials=None, unit_source="")
         add(l, "income", True, INC)

@@ -6,9 +6,10 @@ from .forecast import extract_forecast
 from .models import FinancialSnapshot, StatementLine
 
 INCOME = {
-    # Banks print «جمع درآمدهای عملیاتی» (total of net facility/fee/investment income);
-    # operating companies print «درآمدهای عملیاتی». Both are the revenue line.
-    "revenue": ("درآمدهای عملیاتی", "جمع درآمدهای عملیاتی"),
+    # Banks print «درآمد عملیاتی» (وبملت, verified on its real statements) or
+    # «جمع درآمدهای عملیاتی»; operating companies print «درآمدهای عملیاتی».
+    # All three are the revenue line.
+    "revenue": ("درآمدهای عملیاتی", "جمع درآمدهای عملیاتی", "درآمد عملیاتی"),
     "cogs": "بهای تمام شده درآمدهای عملیاتی",
     "gross_profit": "سود(زیان) ناخالص",
     "operating_profit": ("سود(زیان) عملیاتی", "سود عملیاتی"),
