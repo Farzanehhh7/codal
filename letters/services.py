@@ -9,6 +9,7 @@ from .excel_html import detect_unit, parse_html_excel
 from .metrics import compute_snapshots
 from .models import Letter, StatementLine, StatementTable
 from .parsing import item_to_fields, parse_title
+from .privacy import redact_rows
 
 log = logging.getLogger(__name__)
 
@@ -163,9 +164,17 @@ def parse_letter(letter) -> dict:
     with transaction.atomic():
         letter.tables.all().delete()  # cascades to lines
         for t in tables:
+            rows, headers = t["rows"], t["headers"]
+            if t["kind"] not in ("income", "comprehensive", "balance", "cashflow"):
+                # Board/signatory tables print national codes; never store them.
+                # Typed financial tables keep their rows verbatim (money cells
+                # carry separators) and the API withholds them if an ID slips in.
+                rows, _ = redact_rows(rows)
+                headers, _ = redact_rows([headers]) if headers else (headers, 0)
+                headers = headers[0] if headers else headers
             st = StatementTable.objects.create(
                 letter=letter, order=t["order"], kind=t["kind"], heading=t["heading"][:300],
-                is_consolidated=t["is_consolidated"], headers=t["headers"], audit=t["audit"], rows=t["rows"],
+                is_consolidated=t["is_consolidated"], headers=headers, audit=t["audit"], rows=rows,
             )
             lines = [
                 StatementLine(

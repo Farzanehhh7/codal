@@ -10,9 +10,28 @@ except ImportError:  # pragma: no cover
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "dev-only-insecure-key")
-DEBUG = os.getenv("DJANGO_DEBUG", "1") == "1"
-ALLOWED_HOSTS = ["*"] if DEBUG else os.getenv("DJANGO_ALLOWED_HOSTS", "").split(",")
+DEBUG = os.getenv("DJANGO_DEBUG", "1").strip().lower() in ("1", "true", "yes", "on")
+SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "dev-only-insecure-key" if DEBUG else "")
+ALLOWED_HOSTS = (
+    ["*"] if DEBUG
+    else [h.strip() for h in os.getenv("DJANGO_ALLOWED_HOSTS", "").split(",") if h.strip()]
+)
+
+if not DEBUG:
+    # Fail closed: a production run must say who it is and who may call it.
+    from django.core.exceptions import ImproperlyConfigured
+
+    _missing = []
+    if not SECRET_KEY or SECRET_KEY == "dev-only-insecure-key":
+        _missing.append("DJANGO_SECRET_KEY")
+    if not ALLOWED_HOSTS:
+        _missing.append("DJANGO_ALLOWED_HOSTS")
+    if not os.getenv("CODAL_API_KEY", "") and os.getenv("CODAL_API_ALLOW_OPEN", "0") != "1":
+        _missing.append("CODAL_API_KEY")
+    if _missing:
+        raise ImproperlyConfigured(
+            "DJANGO_DEBUG=0 requires " + ", ".join(_missing) + " to be set (see .env.example)"
+        )
 
 INSTALLED_APPS = [
     "django.contrib.admin",
@@ -32,6 +51,7 @@ MIDDLEWARE = [
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
+    "django.middleware.clickjacking.XFrameOptionsMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
 ]
@@ -80,6 +100,17 @@ USE_TZ = True
 STATIC_URL = "static/"
 MEDIA_ROOT = BASE_DIR / "media"
 
+# --- Security (production) ---
+X_FRAME_OPTIONS = "DENY"
+SECURE_CONTENT_TYPE_NOSNIFF = True
+SECURE_REFERRER_POLICY = "same-origin"
+if not DEBUG:
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    SECURE_SSL_REDIRECT = os.getenv("DJANGO_SECURE_SSL_REDIRECT", "1") == "1"
+    SECURE_HSTS_SECONDS = int(os.getenv("DJANGO_HSTS_SECONDS", "31536000"))
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+
 # --- Celery ---
 CELERY_BROKER_URL = os.getenv("CELERY_BROKER_URL", "redis://localhost:6379/0")
 CELERY_TIMEZONE = TIME_ZONE
@@ -103,7 +134,10 @@ CODAL_EXCEL_LETTER_CODES = [
 ]
 
 # --- API ---
-CODAL_API_KEY = os.getenv("CODAL_API_KEY", "")  # if set, clients must send header X-API-Key
+CODAL_API_KEY = os.getenv("CODAL_API_KEY", "")  # clients must send header X-API-Key
+# Open API (no key) is for local development only; production requires a key
+# unless CODAL_API_ALLOW_OPEN=1 is set explicitly.
+CODAL_API_ALLOW_OPEN = os.getenv("CODAL_API_ALLOW_OPEN", "1" if DEBUG else "0") == "1"
 CORS_ALLOWED_ORIGINS = [
     o.strip()
     for o in os.getenv("CORS_ALLOWED_ORIGINS", "http://localhost:5173,http://localhost:3000").split(",")

@@ -7,12 +7,17 @@ from rest_framework.permissions import BasePermission
 
 
 class ApiKeyOrOpen(BasePermission):
-    """If CODAL_API_KEY is set, requests must send it in the X-API-Key header."""
+    """Requests must send CODAL_API_KEY in the X-API-Key header.
+
+    Open access is a local-development convenience only (CODAL_API_ALLOW_OPEN,
+    on by default only with DEBUG): without a key or that flag the API denies
+    everything, and production settings refuse to start in that state.
+    """
 
     def has_permission(self, request, view):
         key = getattr(settings, "CODAL_API_KEY", "")
         if not key:
-            return True
+            return bool(getattr(settings, "CODAL_API_ALLOW_OPEN", False))
         return secrets.compare_digest(request.headers.get("X-API-Key", "").encode(), key.encode())
 
 
