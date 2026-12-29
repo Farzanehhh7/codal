@@ -62,6 +62,9 @@ def row(v):
         "net_margin": _f(v["net_margin"]), "core_share": _f(v["core_share"]),
         "revenue_growth": _f(v["revenue_growth"]), "net_income_growth": _f(v["net_income_growth"]),
         "non_operating_profit": v["non_operating_profit"], "profit_jump": v["profit_jump"], "unverified": v["unverified"],
+        "shares": v["shares"], "shares_at_period_end": v["shares_at_period_end"],
+        "capital_changed": v["capital_changed"], "eps_period_shares": _f(v["eps_period_shares"]),
+        "pb_if_cash_increase": _f(v["pb_if_cash_increase"]),
         "note": v["note"],
     }
 

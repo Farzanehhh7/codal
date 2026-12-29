@@ -82,6 +82,40 @@ class ValuationTests(TestCase):
         self.assertAlmostEqual(float(v["eps_vs_tsetmc"]), 1.0, places=3)
         self.assertEqual(v["note"], "")
 
+    def _add_capital(self, million_rials):
+        bal = StatementTable.objects.get(kind="balance")
+        StatementLine.objects.create(table=bal, letter=bal.letter, kind="balance", is_consolidated=True, order=1,
+                                     label="سرمایه", label_key=squash("سرمایه"), v1=D(million_rials))
+
+    def test_capital_increase_since_period_end_is_flagged(self):
+        build()   # 10B shares today
+        self._add_capital(5_000_000)   # statement capital = 5B shares at 1,000 rials nominal
+        v = valuation("قرن", True, today=jdatetime.date(1405, 9, 27))
+        self.assertTrue(v["capital_changed"])
+        self.assertEqual(v["shares_at_period_end"], 5_000_000_000)
+        self.assertIn("capital changed since period end", v["note"])
+        # EPS on today's shares is half the period-end-share EPS; P/E is market cap / TTM either way.
+        self.assertEqual(v["eps_period_shares"], v["eps"] * 2)
+        # P/B on pre-increase equity vs equity topped up by a cash increase of 5,000,000M rials.
+        self.assertAlmostEqual(float(v["pb"]), 2.869, places=6)
+        self.assertAlmostEqual(float(v["pb_if_cash_increase"]), 286_900_000 / 105_000_000, places=6)
+
+    def test_unchanged_capital_is_not_flagged(self):
+        build()
+        self._add_capital(10_000_000)   # exactly today's 10B shares
+        v = valuation("قرن", True, today=jdatetime.date(1405, 9, 27))
+        self.assertFalse(v["capital_changed"])
+        self.assertEqual(v["shares_at_period_end"], 10_000_000_000)
+        self.assertIsNone(v["pb_if_cash_increase"])
+        self.assertEqual(v["note"], "")
+
+    def test_implausible_share_mismatch_is_a_caveat_not_a_flag(self):
+        build()
+        self._add_capital(100_000_000)   # implies 100B shares: different nominal value or stale statement
+        v = valuation("قرن", True, today=jdatetime.date(1405, 9, 27))
+        self.assertFalse(v["capital_changed"])
+        self.assertIn("does not match statement capital", v["note"])
+
     def test_loss_has_no_pe(self):
         build()
         StatementLine.objects.filter(label="سود(زیان) خالص").update(v1=D(-5), v3=D(-1), v2=D(0))

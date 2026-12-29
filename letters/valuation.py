@@ -8,6 +8,14 @@ end in different months: e.g. Tir for some companies, Esfand for most). Otherwis
 Two real-world variants are handled: headers WITHOUT dates (columns identified by their wording «سال مالی» /
 «دوره»; a caveat is returned) and statements with only two value columns (banks): the last fiscal year then comes
 from that company's parsed ANNUAL statement.
+
+Share-count timing: EPS is TTM earnings over the CURRENT share count (restated, so it compares with today's
+price and TSETMC's EPS; P/E is then market cap / TTM earnings either way). When the registered capital in the
+statement (سرمایه / 1,000 rials nominal) differs from today's share count, capital changed after the period
+end: that is flagged, EPS on the period-end share count is returned too, and P/B (today's market cap over the
+statement's pre-increase equity) gets a `pb_if_cash_increase` variant that adds the increase to equity, since a
+cash-funded increase raises equity while a bonus issue does not. Verified on real data 2026-12-30: 8 of 64
+mapped symbols had changed capital since their latest period end (e.g. البرز 1.65x).
 """
 import re
 from decimal import Decimal
@@ -22,6 +30,8 @@ from .models import FinancialSnapshot, StatementLine
 
 _DATE = re.compile(r"(\d{4})/(\d{2})/(\d{2})")
 NET_INCOME_KEY = squash("سود(زیان) خالص")
+CAPITAL_KEYS = (squash("سرمایه"), squash("سرمایه ثبت شده"))
+NOMINAL_RIALS = Decimal(1000)   # nominal value of one share for listed Iranian companies
 _MILLION = Decimal(1_000_000)
 SCOPES = {"consolidated": True, "standalone": False}
 BASE_MARKET_WORDS = ("پایه", "توافقی")   # base market and negotiated market: thin, high-risk boards
@@ -186,6 +196,38 @@ def _line(letter, consolidated, key):
             .select_related("table").order_by("table_id", "order").first())
 
 
+def _capital_timing(out, letter, consolidated, snap, inst, notes):
+    """Compare today's share count with the statement's registered capital.
+
+    Fills shares_at_period_end and, when capital changed after the period end,
+    capital_changed + eps_period_shares + pb_if_cash_increase (see module docstring).
+    """
+    if not inst.shares or not letter.unit_rials:
+        return
+    line = (StatementLine.objects.filter(letter=letter, kind="balance", is_consolidated=consolidated,
+                                         label_key__in=CAPITAL_KEYS)
+            .order_by("table_id", "order").first())
+    if line is None or not line.v1 or line.v1 <= 0:
+        return
+    shares_period = line.v1 * letter.unit_rials / NOMINAL_RIALS
+    out["shares_at_period_end"] = int(shares_period.to_integral_value())
+    ratio = Decimal(inst.shares) / shares_period
+    if abs(ratio - 1) <= Decimal("0.01"):
+        return
+    if not (Decimal("0.5") <= ratio <= Decimal(10)):
+        # e.g. a different nominal value, or a years-old statement: do not guess.
+        notes.append("share count does not match statement capital (different nominal value or stale statement?)")
+        return
+    out["capital_changed"] = True
+    notes.append(f"capital changed since period end (shares {ratio:.2f}x the statement's); "
+                 "EPS restated on current shares, P/B uses pre-increase equity")
+    if out["ttm_net_income"] is not None:
+        out["eps_period_shares"] = out["ttm_net_income"] * _MILLION / shares_period
+    if ratio > 1 and out["market_cap"] is not None and snap.equity and snap.equity > 0:
+        increase_million = (Decimal(inst.shares) - shares_period) * NOMINAL_RIALS / _MILLION
+        out["pb_if_cash_increase"] = out["market_cap"] / (snap.equity + increase_million)
+
+
 def valuation(symbol, consolidated, market_date=None, today=None):
     """Valuation dict for one Codal symbol and scope, or None when there is no snapshot or no mapped instrument.
     Money: million rials; eps / price: rials. `market_date` = newest price date in the database (for staleness);
@@ -210,6 +252,8 @@ def valuation(symbol, consolidated, market_date=None, today=None):
         "stale_price": False, "stale_statements": False, "unverified": False,
         "ttm_revenue": None, "ttm_operating_profit": None, "net_margin": None, "core_share": None,
         "non_operating_profit": None, "profit_jump": None, "net_income_growth": None, "revenue_growth": None,
+        "shares_at_period_end": None, "capital_changed": False, "eps_period_shares": None,
+        "pb_if_cash_increase": None,
     }
     notes = []
     if market_date is None:
@@ -246,6 +290,7 @@ def valuation(symbol, consolidated, market_date=None, today=None):
             _earnings_quality(out, symbol, consolidated, snap, letter, notes)
     if out["market_cap"] is not None and snap.equity and snap.equity > 0:
         out["pb"] = out["market_cap"] / snap.equity
+    _capital_timing(out, letter, consolidated, snap, inst, notes)
     if out["pe"] is not None and inst.sector_pe and inst.sector_pe > 0 and snap.entity_type != "fund":
         out["pe_vs_sector"] = out["pe"] / inst.sector_pe       # a negative sector P/E (loss-making group) or a fund's is meaningless
     age = out["period_age_months"]
