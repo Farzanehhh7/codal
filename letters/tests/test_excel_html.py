@@ -279,6 +279,12 @@ class TwoSidedBalanceTests(TestCase):
         self.assertNotIn("حقوقمالکانه", by_key)
 
 
+class FundHeadingTests(TestCase):
+    def test_fund_net_assets_statement_is_balance(self):
+        self.assertEqual(classify("صورت خالص دارایی ها", [["شرح"]]), "balance")
+        self.assertNotEqual(classify("صورت گردش خالص دارایی‌ها", [["شرح"]]), "balance")
+
+
 class CashflowHeadingTests(TestCase):
     def test_both_cashflow_headings(self):
         self.assertEqual(classify("جریان وجوه نقد", [["x"]]), "cashflow")

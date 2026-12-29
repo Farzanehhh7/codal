@@ -157,6 +157,47 @@ class SnapshotTests(TestCase):
         self.assertEqual(s.net_margin, Decimal("0.25"))
         self.assertEqual(s.debt_ratio, Decimal("0.6"))
 
+    def test_holding_standalone_labels(self):
+        # وخارزم standalone (verified 2026-12-30): revenue «جمع درآمدهای عملیاتی»,
+        # no cost of sales / gross profit, so it stays in the «other» bucket.
+        l = mk_letter(7)
+        add(l, "income", False, [
+            ("درآمد سود سهام", "درآمدسودسهام", 800, 700),
+            ("جمع درآمدهای عملیاتی", "جمعدرآمدهایعملیاتی", 1000, 900),
+            ("سود (زیان) عملیاتی", "سود(زیان)عملیاتی", 950, 850),
+            ("سود (زیان) خالص", "سود(زیان)خالص", 900, 800),
+        ])
+        add(l, "balance", False, BAL)
+        compute_snapshots(l)
+        s = FinancialSnapshot.objects.get()
+        self.assertEqual(s.entity_type, "other")
+        self.assertEqual(s.revenue, Decimal(1000))
+        self.assertEqual(s.operating_margin, Decimal("0.95"))
+        self.assertEqual(s.net_margin, Decimal("0.9"))
+        self.assertIsNone(s.gross_margin)
+
+    def test_fund_labels(self):
+        # آسام (verified 2026-12-30): revenue «جمع درآمدها», equity is «خالص دارایی‌ها»
+        # on the «صورت خالص دارایی‌ها» balance sheet.
+        l = mk_letter(8)
+        add(l, "income", False, [
+            ("جمع درآمدها", "جمعدرآمدها", 1000, 900),
+            ("سود (زیان) قبل از هزینه‌های مالی", "سود(زیان)قبلازهزینههایمالی", 950, 850),
+            ("سود (زیان) خالص", "سود(زیان)خالص", 900, 800),
+            ("خالص دارایی‌ها (واحدهای سرمایه‌گذاری) پایان دوره", "خالصداراییها(واحدهایسرمایهگذاری)پایاندوره", 5000, 4000),
+        ])
+        add(l, "balance", False, [
+            ("جمع دارایی‌ها", "جمعداراییها", 1100, 1000),
+            ("جمع بدهی‌ها", "جمعبدهیها", 100, 90),
+            ("خالص دارایی‌ها", "خالصداراییها", 1000, 910),
+        ])
+        compute_snapshots(l)
+        s = FinancialSnapshot.objects.get()
+        self.assertEqual(s.entity_type, "fund")
+        self.assertEqual((s.revenue, s.equity, s.total_assets), (Decimal(1000), Decimal(1000), Decimal(1100)))
+        self.assertEqual(s.net_margin, Decimal("0.9"))
+        self.assertAlmostEqual(float(s.debt_ratio), 100 / 1100, places=4)
+
     def test_unknown_unit_gives_ratios_but_no_money(self):
         l = mk_letter(unit_rials=None, unit_source="")
         add(l, "income", True, INC)

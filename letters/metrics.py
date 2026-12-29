@@ -7,12 +7,14 @@ from .models import FinancialSnapshot, StatementLine
 
 INCOME = {
     # Banks print «درآمد عملیاتی» (وبملت, verified on its real statements) or
-    # «جمع درآمدهای عملیاتی»; insurers print «درآمدهای بیمه‌ای» (البرز, verified
-    # 2026-12-30); operating companies print «درآمدهای عملیاتی». All are revenue.
-    "revenue": ("درآمدهای عملیاتی", "جمع درآمدهای عملیاتی", "درآمد عملیاتی", "درآمدهای بیمه‌ای"),
+    # «جمع درآمدهای عملیاتی» (also investment holdings standalone, وخارزم);
+    # insurers print «درآمدهای بیمه‌ای» (البرز, verified 2026-12-30); funds print
+    # «جمع درآمدها» (آسام, verified 2026-12-30); operating companies print
+    # «درآمدهای عملیاتی». All are revenue.
+    "revenue": ("درآمدهای عملیاتی", "جمع درآمدهای عملیاتی", "درآمد عملیاتی", "درآمدهای بیمه‌ای", "جمع درآمدها"),
     "cogs": "بهای تمام شده درآمدهای عملیاتی",
     "gross_profit": ("سود(زیان) ناخالص", "سود (زیان) ناخالص فعالیتهای بیمه‌ای"),
-    "operating_profit": ("سود(زیان) عملیاتی", "سود عملیاتی"),
+    "operating_profit": ("سود(زیان) عملیاتی", "سود عملیاتی", "سود (زیان) قبل از هزینه‌های مالی"),
     "finance_cost": "هزینه‌های مالی",
     "net_income": ("سود(زیان) خالص", "سود خالص"),
 }
@@ -21,7 +23,7 @@ BALANCE = {
     "current_assets": "جمع دارایی‌های جاری",
     "total_liabilities": "جمع بدهی‌ها",
     "current_liabilities": "جمع بدهی‌های جاری",
-    "equity": "جمع حقوق مالکانه",
+    "equity": ("جمع حقوق مالکانه", "خالص دارایی‌ها"),   # funds: net assets are the equity
     "cash": "موجودی نقد",
 }
 _FUND_PREFIX = squash("خالص دارایی‌ها (واحدهای سرمایه‌گذاری)")

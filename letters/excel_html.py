@@ -157,6 +157,8 @@ def classify(heading: str, rows: list) -> str:
         return "income"
     if "ترازنامه" in h or "وضعیتمالی" in h:
         return "balance"
+    if "خالصدارایی" in h and "گردش" not in h:
+        return "balance"   # funds: «صورت خالص دارایی‌ها» is their balance sheet (verified آسام, 2026-12-30)
     if "جریان" in h and "نقد" in h:   # «جریان‌های نقدی» and «جریان وجوه نقد»
         return "cashflow"
     if "تغییراتدرحقوق" in h:
