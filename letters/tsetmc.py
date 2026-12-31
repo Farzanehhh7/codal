@@ -128,6 +128,91 @@ def pick_candidates(symbol: str, found: list[dict]) -> list[dict]:
     return out
 
 
+# ------------------------------------------------- smarter, still cautious matching
+# Codal fund symbols often carry a suffix TSETMC does not use («آشنا ثابت»,
+# «برلیان بازار»); searching the stripped core finds the fund. The reverse risk
+# is worse: a debt/bond/filter instrument that merely shares a word with the
+# stock («دخانیات» -> a filter, «شهر فرش» -> murabaha bonds). Wrong mapping is
+# worse than no mapping, so debt-like candidates are rejected outright and
+# fuzzy matches auto-map only when they are unique and near-identical.
+FUND_SUFFIXES = ("بازار", "ثابت", "سهام", "یکم", "دوم", "سوم")
+REJECT_WORDS = ("مرابحه", "اوراق", "صکوک", "اجاره", "فیلتر", "اختیار", "آتی",
+                "سلف", "خزانه", "گام", "مشارکت", "رهنی", "منفعت")
+
+
+def strip_fund_suffix(symbol: str) -> str:
+    """«آشنا ثابت» -> «آشنا»; unchanged when no known suffix is present."""
+    words = clean_text(symbol).split()
+    while len(words) > 1 and words[-1] in FUND_SUFFIXES:
+        words.pop()
+    return " ".join(words)
+
+
+def search_variants(symbol: str) -> list[str]:
+    """Search texts to try, cheapest first: the symbol itself, then its core."""
+    key = clean_text(symbol)
+    core = strip_fund_suffix(key)
+    return [key] if core == key else [key, core]
+
+
+def reject_reason(candidate: dict):
+    """Why this candidate can never be the stock/fund itself, or None."""
+    if candidate.get("flow") == FLOW_DERIVATIVES:
+        return "derivative instrument"
+    text = symbol_key(candidate.get("symbol", "")) + symbol_key(candidate.get("name", ""))
+    for word in REJECT_WORDS:
+        if symbol_key(word) in text:
+            return f"debt/filter-like instrument ({word})"
+    return None
+
+
+def _similarity(a: str, b: str) -> float:
+    from difflib import SequenceMatcher
+    return SequenceMatcher(None, a, b).ratio()
+
+
+def smart_candidates(symbol: str, found: list[dict]) -> dict:
+    """Classify search hits for one Codal symbol.
+
+    -> {"auto": candidate or None, "review": [candidate+reason+score, ...]}
+    Auto-map only on: exact symbol, exact stripped-core symbol, or a unique
+    fuzzy symbol match scoring >= 0.92 and clearly ahead of the runner-up.
+    Everything else is returned for human review with its reason.
+    """
+    key, core_key = symbol_key(symbol), symbol_key(strip_fund_suffix(symbol))
+    seen, usable, review = set(), [], []
+    for c in found:
+        if c["ins_code"] in seen:
+            continue
+        seen.add(c["ins_code"])
+        reason = reject_reason(c)
+        if reason:
+            if c.get("flow") != FLOW_DERIVATIVES:   # derivatives are noise, not review material
+                review.append({**c, "reason": reason, "score": 0.0})
+        else:
+            usable.append(c)
+    exact = [c for c in usable if symbol_key(c["symbol"]) == key]
+    core = [c for c in usable if symbol_key(c["symbol"]) == core_key and core_key != key]
+    for group, why in ((exact, "exact symbol"), (core, "exact core symbol after fund-suffix strip")):
+        if len(group) == 1:
+            return {"auto": {**group[0], "reason": why, "score": 1.0}, "review": review}
+        if len(group) > 1:
+            review += [{**c, "reason": f"{why}, but {len(group)} instruments share it",
+                        "score": 1.0} for c in group]
+            return {"auto": None, "review": review}
+    scored = sorted(
+        ({**c, "score": round(_similarity(core_key, symbol_key(c["symbol"])), 3)}
+         for c in usable),
+        key=lambda c: c["score"], reverse=True)
+    if scored and scored[0]["score"] >= 0.92 and (
+            len(scored) == 1 or scored[0]["score"] - scored[1]["score"] >= 0.05):
+        return {"auto": {**scored[0], "reason": "unique near-identical symbol"},
+                "review": review + [{**c, "reason": "weaker fuzzy match"} for c in scored[1:5]]}
+    review += [{**c, "reason": "fuzzy only; not confident enough to auto-map"}
+               for c in scored[:5]]
+    return {"auto": None, "review": review}
+
+
 def parse_info(data) -> dict:
     i = (data or {}).get("instrumentInfo") or {}
     eps = i.get("eps") or {}

@@ -167,7 +167,8 @@ class SyncTests(TestCase):
         c.daily = {"closingPriceDaily": newer}
         DailyPrice.objects.filter(date__gt=date(2026, 8, 2)).delete()                  # stored history ends 2026-08-02
         sync_prices(c, self.inst)                       # returned rows start 2026-12-15 > 2026-08-02: gap -> full refetch
-        self.assertEqual(c.calls, [("daily", 30), ("daily", 0)])
+        self.assertEqual(c.calls[1], ("daily", 0))   # window sized to the gap, still short of it -> full refetch
+        self.assertGreater(c.calls[0][1], 30)
 
     def test_upsert_updates_intraday_row(self):
         c = FakeClient()
@@ -233,3 +234,92 @@ class ResolveAmbiguousTests(TestCase):
             call_command("map_symbols", "--limit", "0", "--resolve", stdout=out)
         self.assertEqual(SymbolMapping.objects.get(symbol="خکاوه").instrument.ins_code, self.NEW)
         self.assertIn("خکاوه: matched -> 222", out.getvalue())
+
+
+class SmartMappingTests(TestCase):
+    """Synthetic search hits shaped like the real unmatched cases."""
+
+    def client_returning(self, by_text):
+        class C:
+            def __init__(self):
+                self.calls = []
+
+            def search(self, text):
+                self.calls.append(text)
+                return {"instrumentSearch": by_text.get(text, [])}
+        return C()
+
+    @staticmethod
+    def hit(code, symbol, name, flow=1):
+        return {"insCode": code, "lVal18AFC": symbol, "lVal30": name, "flow": flow}
+
+    def test_fund_suffix_stripped_then_exact_core_matches(self):
+        c = self.client_returning({
+            "آشنا ثابت": [],
+            "آشنا": [self.hit("111", "آشنا", "صندوق سرمایه‌گذاری آشنا")],
+        })
+        m = map_symbol(c, "آشنا ثابت")
+        self.assertEqual((m.status, m.instrument.ins_code), ("matched", "111"))
+        self.assertEqual(c.calls, ["آشنا ثابت", "آشنا"])   # one extra search, only when needed
+
+    def test_exact_match_costs_one_search(self):
+        c = self.client_returning({"آشنا": [self.hit("111", "آشنا", "صندوق آشنا")]})
+        map_symbol(c, "آشنا")
+        self.assertEqual(c.calls, ["آشنا"])
+
+    def test_debt_and_filter_candidates_are_rejected(self):
+        c = self.client_returning({
+            "دخانیات": [self.hit("222", "فیلتر دخانیات", "فیلتر شیکونین")],
+            "شهر فرش": [self.hit("333", "مرابحه شهر فرش", "اوراق مرابحه شهر فرش")],
+        })
+        for sym in ("دخانیات", "شهر فرش"):
+            m = map_symbol(c, sym)
+            self.assertEqual(m.status, "unmatched", sym)
+            self.assertIsNone(m.instrument)
+            self.assertTrue(any("debt/filter" in x["reason"] for x in m.candidates), sym)
+
+    def test_fuzzy_below_threshold_stays_for_review(self):
+        c = self.client_returning({
+            "برلیان بازار": [],
+            "برلیان": [self.hit("444", "برلیا", "صندوق برلیا")],   # similar, not identical
+        })
+        m = map_symbol(c, "برلیان بازار")
+        self.assertNotEqual(m.status, "matched")
+        self.assertIsNone(m.instrument)
+        self.assertTrue(m.candidates)
+
+    def test_two_exact_core_matches_stay_ambiguous(self):
+        c = self.client_returning({
+            "فراز بازار": [],
+            "فراز": [self.hit("555", "فراز", "صندوق فراز"),
+                     self.hit("666", "فراز", "صندوق فراز قدیم")],
+        })
+        m = map_symbol(c, "فراز بازار")
+        self.assertEqual(m.status, "ambiguous")
+        self.assertIsNone(m.instrument)
+        self.assertEqual(len(m.candidates), 2)
+
+
+class IncrementalSyncTests(TestCase):
+    def setUp(self):
+        self.inst = Instrument.objects.create(ins_code=INS, symbol="فملی")
+
+    def test_window_sized_to_gap(self):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from letters.market import incremental_window
+        today = timezone.localdate()
+        self.assertEqual(incremental_window(today, today), 30)          # synced today: minimum
+        self.assertGreater(incremental_window(today - timedelta(days=180), today), 100)
+        self.assertLessEqual(incremental_window(today - timedelta(days=5000), today), 250)
+
+    def test_report_counts_new_rows_and_requests(self):
+        from letters.market import sync_prices_report
+        c = FakeClient()
+        first = sync_prices_report(c, self.inst)
+        self.assertEqual((first["requests"], first["rows_new"], first["rows_stored"]), (1, 11, 11))
+        second = sync_prices_report(c, self.inst)
+        self.assertEqual(second["rows_new"], 0)                          # nothing duplicated
+        self.assertEqual(DailyPrice.objects.count(), 11)

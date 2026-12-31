@@ -6,7 +6,8 @@ from django.utils import timezone
 
 from .excel_html import clean_text
 from .market_models import DailyPrice, Instrument, SymbolMapping
-from .tsetmc import parse_daily, parse_info, parse_search, pick_candidates
+from .tsetmc import (adjustment_events, parse_daily, parse_info, parse_search,
+                     search_variants, smart_candidates)
 
 log = logging.getLogger(__name__)
 
@@ -21,27 +22,49 @@ def upsert_instrument(ins_code, **fields) -> Instrument:
 
 
 def map_symbol(client, symbol: str) -> SymbolMapping:
-    """Search TSETMC for a Codal symbol; one exact non-derivative match -> matched. Manual mappings are kept."""
+    """Map a Codal symbol to a TSETMC instrument, cautiously.
+
+    Exact symbol first; if that fails and the symbol carries a fund suffix
+    («ثابت»/«بازار»/...), one extra search on the stripped core. Debt/bond/
+    filter candidates are rejected, fuzzy matches auto-map only when unique
+    and near-identical, and everything else stays for human review with the
+    candidates and the reason each was not auto-mapped. Manual mappings are
+    kept and cost no request.
+    """
     key = clean_text(symbol)
     existing = SymbolMapping.objects.filter(symbol=key).first()
     if existing and existing.status == SymbolMapping.Status.MANUAL:
         return existing
-    found = parse_search(client.search(key))
-    cands = pick_candidates(key, found)
+    found, result = [], {"auto": None, "review": []}
+    for variant in search_variants(key):
+        found += parse_search(client.search(variant))
+        result = smart_candidates(key, found)
+        if result["auto"]:
+            break
     inst, status = None, SymbolMapping.Status.UNMATCHED
-    if len(cands) == 1:
-        c = cands[0]
+    if result["auto"]:
+        c = result["auto"]
         inst = upsert_instrument(c["ins_code"], symbol=c["symbol"], name=c["name"])
-        status = SymbolMapping.Status.MATCHED
-        shown = cands
-    elif len(cands) > 1:
-        status, shown = SymbolMapping.Status.AMBIGUOUS, cands
+        status, shown = SymbolMapping.Status.MATCHED, [c]
+    elif any(c.get("score", 0) >= 0.92 for c in result["review"]):
+        status, shown = SymbolMapping.Status.AMBIGUOUS, result["review"][:8]
     else:
-        shown = [c for c in found if c["flow"] != 3][:5]   # nearest non-derivative hits, for the human reviewer
+        shown = result["review"][:8]
     m, _ = SymbolMapping.objects.update_or_create(
         symbol=key, defaults={"instrument": inst, "status": status, "candidates": shown}
     )
     return m
+
+
+def coverage_report() -> dict:
+    """Mapping coverage: matched/manual, ambiguous, unmatched, and totals."""
+    counts = {s: SymbolMapping.objects.filter(status=s).count()
+              for s in SymbolMapping.Status.values}
+    counts["total"] = sum(counts.values())
+    counts["price_rows"] = DailyPrice.objects.count()
+    counts["instruments_with_prices"] = (
+        DailyPrice.objects.values("instrument").distinct().count())
+    return counts
 
 
 def resolve_ambiguous(client, mapping: SymbolMapping, window=10) -> SymbolMapping:
@@ -102,15 +125,53 @@ def _upsert_prices(inst: Instrument, rows) -> int:
     return len(objs)
 
 
-def sync_prices(client, inst: Instrument, full=False) -> int:
-    """Idempotent. First run (or full=True) pulls the whole history; later runs pull a short window and
-    fall back to the full history if that window does not reach the last stored date (gap)."""
+def incremental_window(last_date, today=None) -> int:
+    """Rows to request so the window just reaches the last stored date.
+
+    The endpoint counts trading rows, not calendar days; ~5 trading days a
+    week plus a buffer for halts, clamped to [INCREMENTAL_DAYS, 250]. A
+    symbol synced yesterday asks for the minimum, one idle for months asks
+    for enough to bridge the gap in ONE request instead of window+full.
+    """
+    if last_date is None:
+        return 0
+    today = today or timezone.localdate()
+    gap_days = max(0, (today - last_date).days)
+    return min(250, max(INCREMENTAL_DAYS, int(gap_days * 5 / 7) + 10))
+
+
+def sync_prices_report(client, inst: Instrument, full=False) -> dict:
+    """Idempotent price sync with a coverage report.
+
+    First run (or full=True) pulls the whole history in one request; later
+    runs pull only a window sized to the gap since the last stored date and
+    fall back to full history only if that window still does not reach it.
+    Stored rows are upserted, never duplicated; the report counts genuinely
+    new dates separately from refreshed ones.
+    """
     last = inst.prices.aggregate(m=Max("date"))["m"]
-    days = 0 if (full or last is None) else INCREMENTAL_DAYS
+    days = 0 if (full or last is None) else incremental_window(last)
+    requests_made = 1
     rows = parse_daily(client.daily_prices(inst.ins_code, days))
     if days and rows and min(r.date for r in rows) > last:
         rows = parse_daily(client.daily_prices(inst.ins_code, 0))
+        requests_made += 1
+    existing = set(inst.prices.filter(
+        date__in=[r.date for r in rows]).values_list("date", flat=True)) if rows else set()
     n = _upsert_prices(inst, rows)
     inst.prices_synced_at = timezone.now()
     inst.save(update_fields=["prices_synced_at"])
-    return n
+    stored = list(inst.prices.order_by("date").only("date", "close", "prev"))
+    return {
+        "symbol": inst.symbol, "ins_code": inst.ins_code,
+        "requests": requests_made, "window": days,
+        "rows_received": n, "rows_new": sum(1 for r in rows if r.date not in existing),
+        "rows_stored": len(stored),
+        "last_date": stored[-1].date.isoformat() if stored else None,
+        # derived, no extra request: base-price jumps = dividend/capital actions
+        "adjustment_events": len(adjustment_events(stored)),
+    }
+
+
+def sync_prices(client, inst: Instrument, full=False) -> int:
+    return sync_prices_report(client, inst, full=full)["rows_received"]

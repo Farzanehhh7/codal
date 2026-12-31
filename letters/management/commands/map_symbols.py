@@ -2,7 +2,7 @@ import requests
 from django.core.management.base import BaseCommand, CommandError
 
 from letters.excel_html import clean_text
-from letters.market import map_symbol, resolve_ambiguous, set_manual
+from letters.market import coverage_report, map_symbol, resolve_ambiguous, set_manual
 from letters.market_models import SymbolMapping
 from letters.models import Letter
 from letters.tsetmc import TsetmcBlocked, TsetmcClient, TsetmcRateLimited
@@ -40,6 +40,9 @@ class Command(BaseCommand):
             self.stderr.write(f"TSETMC answered {e.response.status_code}: is the insCode a real number from tsetmc.com/instInfo/<insCode>? Nothing was saved.")
         except TsetmcBlocked as e:
             self.stderr.write(f"{e}. Open tsetmc.com in your browser from the same machine to check.")
+        # coverage after every run, including a 429 stop: what is mapped,
+        # what still needs review, and how much price data exists
+        self.stdout.write(f"coverage: {coverage_report()}")
         if o["show"]:
             self._show()
 
@@ -69,5 +72,8 @@ class Command(BaseCommand):
         counts = {s: SymbolMapping.objects.filter(status=s).count() for s in SymbolMapping.Status.values}
         self.stdout.write(f"mappings: {counts}")
         for m in SymbolMapping.objects.filter(status__in=["unmatched", "ambiguous"]).order_by("status", "symbol"):
-            cands = "; ".join(f"{c['symbol']}={c['ins_code']} [{c['name']} | flow {c['flow']}]" for c in m.candidates) or "-"
+            cands = "; ".join(
+                f"{c['symbol']}={c['ins_code']} [{c['name']} | flow {c['flow']}"
+                + (f" | {c['reason']}" if c.get("reason") else "") + "]"
+                for c in m.candidates) or "-"
             self.stdout.write(f"  [{m.status}] {m.symbol}  candidates: {cands}")
