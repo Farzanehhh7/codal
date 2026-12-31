@@ -16,6 +16,7 @@ class Letter(models.Model):
         SKIPPED = "skipped", "skipped"   # not a letter type we download details for
         DONE = "done", "done"
         FAILED = "failed", "failed"
+        EMPTY_FROM_SOURCE = "empty_from_source", "empty_from_source"
 
     class DownloadStatus(models.TextChoices):
         PENDING = "pending", "pending"
@@ -28,6 +29,7 @@ class Letter(models.Model):
         SKIPPED = "skipped", "skipped"
         DONE = "done", "done"
         FAILED = "failed", "failed"
+        EMPTY_FROM_SOURCE = "empty_from_source", "empty_from_source"
 
     tracing_no = models.BigIntegerField(unique=True)
     serial = models.CharField(max_length=256, blank=True, db_index=True)  # LetterSerial token
@@ -58,13 +60,13 @@ class Letter(models.Model):
     # file is downloaded AND parsed; FAILED only once a stage has exhausted its
     # retries. The two stage statuses below say where the letter actually stands.
     detail_status = models.CharField(
-        max_length=10, choices=DetailStatus.choices, default=DetailStatus.PENDING, db_index=True
+        max_length=20, choices=DetailStatus.choices, default=DetailStatus.PENDING, db_index=True
     )
     download_status = models.CharField(
-        max_length=10, choices=DownloadStatus.choices, default=DownloadStatus.PENDING, db_index=True
+        max_length=20, choices=DownloadStatus.choices, default=DownloadStatus.PENDING, db_index=True
     )
     parse_status = models.CharField(
-        max_length=10, choices=ParseStatus.choices, default=ParseStatus.PENDING, db_index=True
+        max_length=20, choices=ParseStatus.choices, default=ParseStatus.PENDING, db_index=True
     )
     download_attempts = models.PositiveSmallIntegerField(default=0)
     parse_attempts = models.PositiveSmallIntegerField(default=0)
@@ -93,7 +95,8 @@ class Letter(models.Model):
     @property
     def detail_retryable(self) -> bool:
         """True while another download/parse attempt may still be made."""
-        if self.detail_status in (self.DetailStatus.DONE, self.DetailStatus.SKIPPED):
+        if self.detail_status in (self.DetailStatus.DONE, self.DetailStatus.SKIPPED,
+                                  self.DetailStatus.EMPTY_FROM_SOURCE):
             return False
         return (self.download_attempts < self.MAX_DETAIL_ATTEMPTS
                 and self.parse_attempts < self.MAX_DETAIL_ATTEMPTS)
@@ -120,6 +123,21 @@ class Letter(models.Model):
         self.detail_status = self.DetailStatus.DONE
         self.parse_attempts = 0
         self.last_error = ""
+        self.next_retry_at = None
+        self._save_state()
+
+    def mark_empty_from_source(self, detail=""):
+        """Codal served a tiny table-less file: the report is empty at the source.
+
+        Terminal like DONE/SKIPPED (no retry in download_latest/backfill), but
+        counted separately in coverage so it is never confused with a missing
+        or failed letter. reset_detail_state() revives it if Codal later
+        publishes a real file (excel_url change)."""
+        self.download_status = self.DownloadStatus.DOWNLOADED
+        self.parse_status = self.ParseStatus.EMPTY_FROM_SOURCE
+        self.detail_status = self.DetailStatus.EMPTY_FROM_SOURCE
+        self.last_attempt_at = timezone.now()
+        self.last_error = f"empty_from_source: {detail}"[:1000]
         self.next_retry_at = None
         self._save_state()
 

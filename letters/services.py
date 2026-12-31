@@ -5,6 +5,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from .client import CodalRateLimited, CodalUnavailable
+from .excel_binary import is_ole2, is_zip, parse_excel_bytes, tables_text
 from .excel_html import detect_unit, parse_html_excel
 from .metrics import compute_snapshots
 from .models import Letter, StatementLine, StatementTable, SyncState
@@ -167,8 +168,20 @@ class EmptyReportError(Exception):
     """The downloaded file held no usable report (empty, or no tables/lines)."""
 
 
+# A table-less HTML file smaller than this is Codal serving an empty report
+# (seen live: ~1.5KB), not a parser failure. Larger table-less files stay
+# ordinary failures so a real parser gap is never hidden.
+EMPTY_SOURCE_MAX_BYTES = 4096
+
+
+def is_empty_from_source(content: bytes) -> bool:
+    return (bool(content) and len(content) < EMPTY_SOURCE_MAX_BYTES
+            and not is_ole2(content) and not is_zip(content)
+            and b"<table" not in content.lower())
+
+
 def parse_letter(letter) -> dict:
-    """Parse letter.excel_file (Codal's HTML-Excel) into tables, lines and snapshots. Idempotent.
+    """Parse letter.excel_file (Codal's HTML-Excel, or a real .xls/.xlsx) into tables, lines and snapshots. Idempotent.
 
     Raises EmptyReportError for an empty file or one with no tables, leaving any
     previously parsed tables untouched and parsed_at unset.
@@ -179,10 +192,19 @@ def parse_letter(letter) -> dict:
         raw = f.read()
     if not raw.strip():
         raise EmptyReportError(f"letter {letter.tracing_no}: downloaded file is empty")
-    if raw[:2] == b"PK":
-        raise UnsupportedFormat("real .xlsx file; this parser handles Codal's HTML-Excel only")
-    text = raw.decode("utf-8", errors="replace")
-    tables = parse_html_excel(text)
+    if is_ole2(raw) or is_zip(raw):
+        # Some "Excel" downloads are real workbooks (legacy OLE2 .xls, or
+        # .xlsx), not HTML. They parse into the same table structure.
+        try:
+            tables = parse_excel_bytes(raw)
+        except ImportError as e:  # e.g. xlrd not installed
+            raise UnsupportedFormat(f"real Excel workbook but a parser library is missing: {e}") from e
+        except Exception as e:
+            raise UnsupportedFormat(f"unreadable real Excel workbook: {e}") from e
+        text = tables_text(tables)
+    else:
+        text = raw.decode("utf-8", errors="replace")
+        tables = parse_html_excel(text)
     if not tables:
         raise EmptyReportError(f"letter {letter.tracing_no}: no tables in downloaded file")
 
@@ -259,11 +281,15 @@ def download_and_parse_letter(client, letter, parse_fn=None, require_lines=False
         except Exception as e:
             log.exception("excel download failed for %s", letter.tracing_no)
             letter.record_detail_failure("download", e)
-            return {"downloaded": False, "parsed": False, "failed": True}
-        ext = "xlsx" if content[:2] == b"PK" else "html"
+            return {"downloaded": False, "parsed": False, "failed": True, "empty_from_source": False}
+        ext = "xlsx" if is_zip(content) else "xls" if is_ole2(content) else "html"
         letter.excel_file.save(f"{letter.tracing_no}.{ext}", ContentFile(content), save=False)
-        letter.mark_downloaded()
         downloaded = True
+        if is_empty_from_source(content):
+            letter.mark_empty_from_source(f"{len(content)} bytes, no table")
+            return {"downloaded": True, "parsed": False, "failed": False,
+                    "empty_from_source": True}
+        letter.mark_downloaded()
     try:
         result = parse_fn(letter)
         if isinstance(result, dict):
@@ -271,9 +297,24 @@ def download_and_parse_letter(client, letter, parse_fn=None, require_lines=False
                 raise EmptyReportError(f"letter {letter.tracing_no}: no tables in downloaded file")
             if require_lines and not result.get("lines"):
                 raise EmptyReportError(f"letter {letter.tracing_no}: no statement lines in downloaded file")
+    except EmptyReportError as e:
+        content = b""
+        if letter.excel_file:
+            with letter.excel_file.open("rb") as f:
+                content = f.read()
+        if is_empty_from_source(content):
+            letter.mark_empty_from_source(f"{len(content)} bytes, no table")
+            return {"downloaded": downloaded, "parsed": False, "failed": False,
+                    "empty_from_source": True}
+        log.exception("parsing failed for %s", letter.tracing_no)
+        letter.record_detail_failure("parse", e)
+        return {"downloaded": downloaded, "parsed": False, "failed": True,
+                "empty_from_source": False}
     except Exception as e:
         log.exception("parsing failed for %s", letter.tracing_no)
         letter.record_detail_failure("parse", e)
-        return {"downloaded": downloaded, "parsed": False, "failed": True}
+        return {"downloaded": downloaded, "parsed": False, "failed": True,
+                "empty_from_source": False}
     letter.mark_parsed()
-    return {"downloaded": downloaded, "parsed": True, "failed": False}
+    return {"downloaded": downloaded, "parsed": True, "failed": False,
+            "empty_from_source": False}

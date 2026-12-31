@@ -33,7 +33,7 @@ class FakeCodal:
 
     def download(self, url):
         self.downloads.append(url)
-        return b"<html><body></body></html>"
+        return b"<html><body><table><tr><td>x</td></tr></table></body></html>"  # not empty_from_source
 
 
 def add_line(letter):
