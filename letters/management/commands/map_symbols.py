@@ -2,7 +2,8 @@ import requests
 from django.core.management.base import BaseCommand, CommandError
 
 from letters.excel_html import clean_text
-from letters.market import coverage_report, map_symbol, resolve_ambiguous, set_manual
+from letters.market import (coverage_report, duplicate_instruments, map_symbol,
+                            resolve_ambiguous, set_manual)
 from letters.market_models import SymbolMapping
 from letters.models import Letter
 from letters.tsetmc import TsetmcBlocked, TsetmcClient, TsetmcRateLimited
@@ -20,8 +21,16 @@ class Command(BaseCommand):
         parser.add_argument("--resolve", action="store_true",
                             help="for ambiguous symbols pick the instrument that traded most recently (ties stay ambiguous)")
         parser.add_argument("--show", action="store_true", help="print counts and the symbols that need review")
+        parser.add_argument("--duplicates", action="store_true",
+                            help="list insCodes mapped from several Codal symbols, with a review verdict; searches nothing")
 
     def handle(self, *args, **o):
+        if o["duplicates"]:
+            for d in duplicate_instruments():
+                self.stdout.write(f"{d['ins_code']} {d['instrument_symbol']} [{d['instrument_name']}]")
+                for r in d["mappings"]:
+                    self.stdout.write(f"  {r['symbol']} [{r['status']}]: {r['verdict']}")
+            return
         client = TsetmcClient()
         try:
             for pair in o["set"] or []:

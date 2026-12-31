@@ -43,9 +43,28 @@ def map_symbol(client, symbol: str) -> SymbolMapping:
             break
     inst, status = None, SymbolMapping.Status.UNMATCHED
     if result["auto"]:
+        # Conservative duplicate guard: if this insCode is already mapped to a
+        # DIFFERENT Codal symbol, the core-stripped match may be a second fund
+        # («اعتماد» vs «اعتماد بازار») rather than the same one. Wrong prices
+        # are worse than a missing mapping, so it stays ambiguous for review
+        # unless a human pins it with --set.
+        clash = (SymbolMapping.objects
+                 .filter(instrument__ins_code=result["auto"]["ins_code"],
+                         status__in=[SymbolMapping.Status.MATCHED,
+                                     SymbolMapping.Status.MANUAL])
+                 .exclude(symbol=key).first())
+        if clash:
+            result = {"auto": None, "review": [
+                {**result["auto"],
+                 "reason": f"insCode already mapped to {clash.symbol}; "
+                           "same fund or a second fund needs human review"}]}
+            status = SymbolMapping.Status.AMBIGUOUS
+    if result["auto"]:
         c = result["auto"]
         inst = upsert_instrument(c["ins_code"], symbol=c["symbol"], name=c["name"])
         status, shown = SymbolMapping.Status.MATCHED, [c]
+    elif status == SymbolMapping.Status.AMBIGUOUS:
+        shown = result["review"][:8]
     elif any(c.get("score", 0) >= 0.92 for c in result["review"]):
         status, shown = SymbolMapping.Status.AMBIGUOUS, result["review"][:8]
     else:
@@ -175,3 +194,42 @@ def sync_prices_report(client, inst: Instrument, full=False) -> dict:
 
 def sync_prices(client, inst: Instrument, full=False) -> int:
     return sync_prices_report(client, inst, full=full)["rows_received"]
+
+
+def duplicate_instruments() -> list[dict]:
+    """insCodes mapped from more than one Codal symbol, for human review.
+
+    Same insCode is by definition one TSETMC instrument; the open question is
+    whether every Codal symbol pointing at it really is that instrument.
+    Safe rule: the mapping whose Codal symbol exactly equals the instrument
+    symbol owns it; a core-stripped mapping («اعتماد بازار» -> «اعتماد») is
+    only certainly the same fund when the instrument's full name carries the
+    suffix too, otherwise it may be a second fund and must be reviewed
+    before its prices are trusted.
+    """
+    from collections import defaultdict
+
+    from .tsetmc import strip_fund_suffix, symbol_key
+    by_code = defaultdict(list)
+    for m in (SymbolMapping.objects.filter(instrument__isnull=False)
+              .select_related("instrument").order_by("symbol")):
+        by_code[m.instrument.ins_code].append(m)
+    out = []
+    for code, mappings in sorted(by_code.items()):
+        if len(mappings) < 2:
+            continue
+        inst = mappings[0].instrument
+        rows = []
+        for m in mappings:
+            if symbol_key(m.symbol) == symbol_key(inst.symbol):
+                verdict = "exact symbol; owns this instrument"
+            elif symbol_key(m.symbol) in symbol_key(inst.name):
+                verdict = "full Codal symbol appears in instrument name; likely same fund"
+            elif strip_fund_suffix(m.symbol) != m.symbol:
+                verdict = "core-stripped match; REVIEW: may be a second fund"
+            else:
+                verdict = "REVIEW: no exact symbol or name evidence"
+            rows.append({"symbol": m.symbol, "status": m.status, "verdict": verdict})
+        out.append({"ins_code": code, "instrument_symbol": inst.symbol,
+                    "instrument_name": inst.name, "mappings": rows})
+    return out

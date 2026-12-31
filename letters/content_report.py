@@ -76,7 +76,10 @@ def build_content_report(limit=15, min_revenue=DEFAULT_MIN_REVENUE, now=None):
         "",
         f"- تاریخ تهیه گزارش: {fa_date(now.date().isoformat())}",
         f"- تازه‌ترین داده صورت مالی: {fa_date(newest_data.date().isoformat()) if newest_data else 'ناموجود'}",
-        f"- پوشش: {fa_num(len(latest))} نماد، {fa_num(total_snaps)} اسنپ‌شات",
+        f"- پوشش داده: {fa_num(len(latest))} نماد دارای اسنپ‌شات، "
+        f"{fa_num(total_snaps)} اسنپ‌شات در کل",
+        "- نماد واردشده به هر بخش در سربرگ همان بخش نوشته شده است؛ "
+        "عدد پوشش بالا کل داده است، نه تعداد نمادهای هر جدول",
         "- واحد مبالغ: میلیون ریال",
         "",
         "> هشدار: این خروجی برای تولید محتواست، نه توصیه خرید یا فروش. "
@@ -86,7 +89,10 @@ def build_content_report(limit=15, min_revenue=DEFAULT_MIN_REVENUE, now=None):
 
     # ۱) تازه‌ترین صورت‌های منتشرشده
     lines += ["## تازه‌ترین صورت‌های مالی منتشرشده", ""]
+    recent_count = min(limit, len(latest))
     recent = sorted(latest.values(), key=lambda s: s.published_at, reverse=True)[:limit]
+    lines += [f"از {fa_num(len(latest))} نماد دارای اسنپ‌شات، "
+              f"{fa_num(recent_count)} نماد تازه‌ترین صورت در این بخش آمده است.", ""]
     lines += _table(
         ["نماد", "دوره", "نوع", "درآمد", "سود خالص", "حاشیه سود خالص"],
         [[s.symbol, _period(s), _scope(s), fa_num(s.revenue), fa_num(s.net_income),
@@ -96,10 +102,16 @@ def build_content_report(limit=15, min_revenue=DEFAULT_MIN_REVENUE, now=None):
     lines += ["## بالاترین حاشیه سود خالص", "",
               f"فقط نمادهایی با درآمد دست‌کم {fa_num(min_revenue)} میلیون ریال در آخرین دوره.",
               ""]
+    margin_eligible = [s for s in latest.values()
+                       if s.net_margin is not None and s.revenue is not None
+                       and s.revenue >= min_revenue]
     ranked = sorted(
         (s for s in latest.values()
          if s.net_margin is not None and s.revenue is not None and s.revenue >= min_revenue),
         key=lambda s: s.net_margin, reverse=True)[:limit]
+    lines += [f"از {fa_num(len(latest))} نماد دارای اسنپ‌شات، "
+              f"{fa_num(len(margin_eligible))} نماد شرط این بخش را دارند و "
+              f"{fa_num(len(ranked))} نماد در جدول آمده است.", ""]
     lines += _table(
         ["نماد", "دوره", "درآمد", "سود خالص", "حاشیه سود خالص"],
         [[s.symbol, _period(s), fa_num(s.revenue), fa_num(s.net_income),
@@ -133,6 +145,9 @@ def build_content_report(limit=15, min_revenue=DEFAULT_MIN_REVENUE, now=None):
             flags.append("⚠ حسابرسی‌نشده")
         pe_rows.append((v["pe"], symbol, snap, v, "؛ ".join(flags) or "—"))
     pe_rows.sort(key=lambda r: r[0])
+    lines += [f"از {fa_num(len(latest))} نماد دارای اسنپ‌شات، "
+              f"{fa_num(len(pe_rows))} نماد P/E مثبت قابل محاسبه دارند و "
+              f"{fa_num(min(limit, len(pe_rows)))} نماد در جدول آمده است.", ""]
     lines += _table(
         ["نماد", "دوره", "P/E", "قیمت پایانی (ریال)", "هشدار"],
         [[symbol, _period(snap), fa_num(pe, 1), fa_num(v.get("close")), flags]
@@ -149,6 +164,8 @@ def build_content_report(limit=15, min_revenue=DEFAULT_MIN_REVENUE, now=None):
         ["نماد", "دوره", "رشد درآمد", "رشد سود خالص"],
         [[s.symbol, _period(s), fa_pct(s.revenue_growth), fa_pct(s.net_income_growth)]
          for s in growth])
+    lines += [f"از {fa_num(len(latest))} نماد دارای اسنپ‌شات، "
+              f"{fa_num(len(growth))} نماد در جدول رشد آمده است.", ""]
     missing = [s.symbol for s in latest.values()
                if s.revenue_growth is None and s.net_income_growth is None]
     if missing:

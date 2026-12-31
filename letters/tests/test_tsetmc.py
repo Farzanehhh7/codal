@@ -323,3 +323,60 @@ class IncrementalSyncTests(TestCase):
         second = sync_prices_report(c, self.inst)
         self.assertEqual(second["rows_new"], 0)                          # nothing duplicated
         self.assertEqual(DailyPrice.objects.count(), 11)
+
+
+class DuplicateMappingTests(TestCase):
+    def client_returning(self, by_text):
+        class C:
+            def search(self, text):
+                return {"instrumentSearch": by_text.get(text, [])}
+        return C()
+
+    @staticmethod
+    def hit(code, symbol, name, flow=1):
+        return {"insCode": code, "lVal18AFC": symbol, "lVal30": name, "flow": flow}
+
+    def test_core_match_to_already_mapped_inscode_stays_ambiguous(self):
+        c = self.client_returning({
+            "اعتماد": [self.hit("777", "اعتماد", "صندوق سرمایه‌گذاری اعتماد")],
+            "اعتماد بازار": [],
+        })
+        first = map_symbol(c, "اعتماد")
+        self.assertEqual(first.status, "matched")
+        second = map_symbol(c, "اعتماد بازار")   # core search finds the same insCode
+        self.assertEqual(second.status, "ambiguous")
+        self.assertIsNone(second.instrument)     # prices must not attach yet
+        self.assertIn("already mapped", second.candidates[0]["reason"])
+
+    def test_duplicate_listing_with_verdicts(self):
+        from letters.market import duplicate_instruments
+        inst = Instrument.objects.create(ins_code="777", symbol="اعتماد",
+                                         name="صندوق سرمایه‌گذاری اعتماد")
+        SymbolMapping.objects.create(symbol="اعتماد", instrument=inst, status="matched")
+        SymbolMapping.objects.create(symbol="اعتماد بازار", instrument=inst, status="matched")
+        dups = duplicate_instruments()
+        self.assertEqual(len(dups), 1)
+        verdicts = {r["symbol"]: r["verdict"] for r in dups[0]["mappings"]}
+        self.assertIn("exact", verdicts["اعتماد"])
+        self.assertIn("REVIEW", verdicts["اعتماد بازار"])
+
+
+class NightlyRunTests(TestCase):
+    def test_stops_on_backfill_429_and_reports_coverage(self):
+        from unittest import mock
+        out = StringIO()
+        with mock.patch("letters.management.commands.nightly_run.download_pending_excels",
+                        return_value={"rate_limited": True, "remaining": 5, "batch": 5}):
+            call_command("nightly_run", "--skip-sync", "--skip-market", stdout=out)
+        text = out.getvalue()
+        self.assertIn("coverage:", text)
+
+    def test_idempotent_second_run_no_new_mapping_searches(self):
+        from unittest import mock
+        letter(1, "فملی")
+        fake = FakeClient()
+        with mock.patch("letters.management.commands.nightly_run.TsetmcClient", return_value=fake):
+            call_command("nightly_run", "--skip-sync", "--skip-backfill", stdout=StringIO())
+            searches = sum(1 for c in fake.calls if c[0] == "search")
+            call_command("nightly_run", "--skip-sync", "--skip-backfill", stdout=StringIO())
+        self.assertEqual(sum(1 for c in fake.calls if c[0] == "search"), searches)

@@ -93,3 +93,13 @@ class ContentReportTests(TestCase):
     def test_fa_num(self):
         self.assertEqual(fa_num(D(1234567)), "۱٬۲۳۴٬۵۶۷")
         self.assertEqual(fa_num(None), "ناموجود")
+
+
+class TransparentHeaderTests(TestCase):
+    def test_header_and_sections_state_their_own_counts(self):
+        from letters.content_report import build_content_report
+        report = build_content_report()
+        self.assertIn("نماد دارای اسنپ‌شات", report)
+        self.assertIn("عدد پوشش بالا کل داده است", report)
+        self.assertIn("شرط این بخش را دارند", report)
+        self.assertIn("P/E مثبت قابل محاسبه دارند", report)
